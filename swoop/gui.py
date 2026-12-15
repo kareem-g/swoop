@@ -7,6 +7,11 @@ server over WebSocket, auto-starting it from this same Python (venv)
 when nothing answers, and stopping the one it started on quit. Keys
 reach the brain only through the child process environment.
 
+The thinking/status panel lives INSIDE the main window (state,
+streamed commands, current target, inline confirmation). A separate
+floating companion overlay exists only as an opt-in setting
+(floating_companion, off by default).
+
 Push-to-talk: hold Ctrl+Space in the app window, or hold the Talk
 button. A global shortcut is requested from the desktop portal on
 Wayland (best-effort); `swoop doctor` reports what is actually live.
@@ -26,7 +31,11 @@ import time
 
 from .backends import choose_backends, probe_env
 from .brain import DEFAULT_PORT, brain_alive, decode_frame
-from .config import Settings, store_key
+from .config import Settings, get_key, store_key
+from .provider_catalog import (CATALOG, check_provider,
+                               default_base_url, info_for,
+                               provider_config_string,
+                               split_config_string)
 from .safety import StopControl
 
 STATES = ("idle", "listening", "thinking", "working", "paused",
@@ -37,6 +46,51 @@ STATE_COLORS = {
     "paused": (1.0, 0.72, 0.2), "error": (1.0, 0.35, 0.35),
     "done": (0.2, 0.85, 0.55),
 }
+
+
+class ThinkingPanel:
+    """In-app thinking state: pure logic, rendered by the window.
+
+    Everything the separate companion used to show -- state, the
+    streamed command lines, current target, confirmation -- is
+    tracked here and displayed inside the main Swoop window.
+    """
+
+    def __init__(self, max_lines: int = 12) -> None:
+        self.state = "idle"
+        self.lines: list[str] = []
+        self.target = ""
+        self.confirm_text = ""
+        self.max_lines = max_lines
+
+    def set_state(self, state: str) -> None:
+        self.state = state if state in STATES else "idle"
+
+    def add_line(self, text: str) -> None:
+        for line in str(text).splitlines():
+            if line.strip():
+                self.lines.append(line)
+        self.lines = self.lines[-self.max_lines:]
+
+    def add_command(self, command: str, point=None) -> None:
+        self.set_state("working")
+        self.add_line(f"-> {command}")
+        if point:
+            self.target = f"target {int(point[0])},{int(point[1])}"
+
+    def set_confirm(self, command: str, reason: str) -> None:
+        self.confirm_text = f"Risky action: {command} ({reason})"
+
+    def clear_confirm(self) -> None:
+        self.confirm_text = ""
+
+    @property
+    def state_text(self) -> str:
+        return f"● {self.state}"
+
+    @property
+    def body_text(self) -> str:
+        return "\n".join(self.lines)
 
 
 class BrainClient:
@@ -66,6 +120,11 @@ class BrainClient:
                 response += chunk
             if b"101" not in response.split(b"\r\n")[0]:
                 return False
+            # The connect timeout must not stay on the socket: with
+            # it, the reader thread died after 3s idle and the GUI
+            # silently stopped receiving brain events (thinking
+            # panel stuck, no command lines).
+            self.sock.settimeout(None)
             self._initial = response.partition(b"\r\n\r\n")[2]
             threading.Thread(target=self._reader, daemon=True).start()
             return True
@@ -260,7 +319,10 @@ def _main_gtk4() -> int:
             self.set_default_size(460, 640)
             self.settings = settings
             self.brain_proc = ensure_brain(settings)
-            self.companion = Companion(app)
+            self.panel = ThinkingPanel()
+            # Floating companion is opt-in; default is in-app only.
+            self.companion = Companion(app) \
+                if settings.floating_companion else None
             self.client = BrainClient(
                 lambda msg: GLib.idle_add(self._on_brain, msg))
             self._recorder = None
@@ -282,12 +344,76 @@ def _main_gtk4() -> int:
             self.status = Gtk.Label(label="idle")
             self.status.set_xalign(0)
             box.append(self.status)
+            self.provider_summary = Gtk.Label(label="", xalign=0)
+            self.provider_summary.set_name("swoop-provider-summary")
+            box.append(self.provider_summary)
+
+            # Tabs inside the one main window: Main (thinking),
+            # Providers (choose + link), Settings.
+            notebook = Gtk.Notebook()
+            notebook.set_name("swoop-tabs")
+            box.append(notebook)
+            main_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                spacing=10)
+            providers_page = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            settings_page = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for page in (main_page, providers_page, settings_page):
+                for margin in ("top", "bottom", "start", "end"):
+                    getattr(page, f"set_margin_{margin}")(10)
+            notebook.append_page(main_page, Gtk.Label(label="Main"))
+            notebook.append_page(providers_page,
+                                 Gtk.Label(label="Providers"))
+            notebook.append_page(settings_page,
+                                 Gtk.Label(label="Settings"))
+            self.notebook = notebook
+
+            # Thinking panel, inside the app: state, target, the
+            # streamed command lines, and inline confirmation.
+            thinking_frame = Gtk.Frame(label="Thinking")
+            thinking_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for margin in ("top", "bottom", "start", "end"):
+                getattr(thinking_box, f"set_margin_{margin}")(10)
+            self.thinking_state = Gtk.Label(label="● idle", xalign=0)
+            self.thinking_state.set_name("swoop-thinking-state")
+            thinking_box.append(self.thinking_state)
+            self.thinking_target = Gtk.Label(label="", xalign=0)
+            self.thinking_target.set_name("swoop-thinking-target")
+            thinking_box.append(self.thinking_target)
+            self.thinking_log = Gtk.Label(label="", xalign=0, wrap=True)
+            self.thinking_log.set_name("swoop-thinking-log")
+            self.thinking_log.set_selectable(True)
+            thinking_scroller = Gtk.ScrolledWindow()
+            thinking_scroller.set_child(self.thinking_log)
+            thinking_scroller.set_min_content_height(110)
+            thinking_box.append(thinking_scroller)
+            # Inline confirmation pill (no separate window).
+            self.confirm_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.confirm_label = Gtk.Label(label="", xalign=0, wrap=True)
+            self.confirm_box.append(self.confirm_label)
+            self.confirm_timer = Gtk.Label(label="", xalign=0)
+            self.confirm_box.append(self.confirm_timer)
+            confirm_row = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.confirm_cancel = Gtk.Button(label="Cancel")
+            self.confirm_now = Gtk.Button(label="Now")
+            self.confirm_now.add_css_class("destructive-action")
+            confirm_row.append(self.confirm_cancel)
+            confirm_row.append(self.confirm_now)
+            self.confirm_box.append(confirm_row)
+            self.confirm_box.set_visible(False)
+            thinking_box.append(self.confirm_box)
+            thinking_frame.set_child(thinking_box)
+            main_page.append(thinking_frame)
 
             self.entry = Gtk.Entry()
             self.entry.set_placeholder_text(
                 "Type a request, e.g. open the notes app and type my list")
             self.entry.connect("activate", lambda *_: self._send_text())
-            box.append(self.entry)
+            main_page.append(self.entry)
 
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             self.talk = Gtk.Button(label="Hold to talk (Ctrl+Space)")
@@ -304,46 +430,120 @@ def _main_gtk4() -> int:
             stop.add_css_class("destructive-action")
             stop.connect("clicked", lambda *_: self._stop())
             row.append(stop)
-            box.append(row)
+            main_page.append(row)
 
             self.mode = Gtk.DropDown.new_from_strings(
                 ["Dry-run", "Background", "Drive"])
             self.mode.set_selected(
                 {"dry-run": 0, "background": 1, "drive": 2}.get(
                     settings.mode, 0))
-            box.append(Gtk.Label(label="Mode", xalign=0))
-            box.append(self.mode)
+            main_page.append(Gtk.Label(label="Mode", xalign=0))
+            main_page.append(self.mode)
 
-            box.append(Gtk.Label(label="Model (vendor:model)", xalign=0))
-            self.provider = Gtk.Entry(text=settings.provider)
-            box.append(self.provider)
-            box.append(Gtk.Label(
-                label="API key (stored in the keyring, never in a file; "
-                      "not needed for claude-session models)",
-                xalign=0))
+            # ---- Providers tab: choose, link, test, activate ----
+            self._selected_vendor, _model = split_config_string(
+                settings.provider)
+            providers_page.append(Gtk.Label(
+                label="Choose a provider, link it, then Use it. "
+                      "Keys go to the keyring, never a file.",
+                xalign=0, wrap=True))
+            self.provider_list = Gtk.ListBox()
+            self.provider_list.set_name("swoop-provider-list")
+            self._provider_rows = {}
+            for info in CATALOG:
+                row_label = Gtk.Label(
+                    label=f"{info.label} \u2014 {info.description}",
+                    xalign=0, wrap=True)
+                row = Gtk.ListBoxRow()
+                row.set_child(row_label)
+                row.set_name(f"swoop-provider-{info.vendor}")
+                self.provider_list.append(row)
+                self._provider_rows[info.vendor] = (row, row_label)
+            self.provider_list.connect(
+                "row-selected", self._provider_row_selected)
+            provider_scroller = Gtk.ScrolledWindow()
+            provider_scroller.set_child(self.provider_list)
+            provider_scroller.set_min_content_height(170)
+            providers_page.append(provider_scroller)
+
+            providers_page.append(Gtk.Label(label="Model preset",
+                                            xalign=0))
+            self.model_preset = Gtk.DropDown.new_from_strings(
+                list(info_for(self._selected_vendor).models))
+            self.model_preset.connect(
+                "notify::selected", self._model_preset_changed)
+            providers_page.append(self.model_preset)
+            providers_page.append(Gtk.Label(label="Model", xalign=0))
+            self.model_entry = Gtk.Entry(text=_model)
+            providers_page.append(self.model_entry)
+
+            self.key_label = Gtk.Label(
+                label="API key (keyring only, never a file)", xalign=0)
+            providers_page.append(self.key_label)
             self.key_entry = Gtk.PasswordEntry()
             self.key_entry.set_show_peek_icon(True)
-            box.append(self.key_entry)
-            save_key = Gtk.Button(label="Save key to keyring")
-            save_key.connect("clicked", lambda *_: self._save_key())
-            box.append(save_key)
+            providers_page.append(self.key_entry)
+            self.save_key_button = Gtk.Button(
+                label="Save key to keyring")
+            self.save_key_button.connect(
+                "clicked", lambda *_: self._save_key())
+            providers_page.append(self.save_key_button)
+            self.key_note = Gtk.Label(label="", xalign=0, wrap=True)
+            providers_page.append(self.key_note)
+
+            self.base_label = Gtk.Label(label="Base URL", xalign=0)
+            providers_page.append(self.base_label)
+            self.base_entry = Gtk.Entry()
+            providers_page.append(self.base_entry)
+
+            link_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                               spacing=8)
+            self.link_button = Gtk.Button(label="Link / Test")
+            self.link_button.connect(
+                "clicked", lambda *_: self._link_provider())
+            link_row.append(self.link_button)
+            self.use_button = Gtk.Button(label="Use this provider")
+            self.use_button.add_css_class("suggested-action")
+            self.use_button.connect(
+                "clicked", lambda *_: self._use_provider())
+            link_row.append(self.use_button)
+            providers_page.append(link_row)
+            self.link_result = Gtk.Label(label="", xalign=0, wrap=True)
+            self.link_result.set_name("swoop-link-result")
+            providers_page.append(self.link_result)
+
+            providers_page.append(Gtk.Label(
+                label="Active provider (vendor:model)", xalign=0))
+            self.provider = Gtk.Entry(text=settings.provider)
+            providers_page.append(self.provider)
+            providers_page.append(Gtk.Label(
+                label="Decider (optional, blank = same provider)",
+                xalign=0))
+            self.decider_entry = Gtk.Entry(text=settings.decider)
+            providers_page.append(self.decider_entry)
+            self._refresh_providers()
 
             self.allow_drive = Gtk.CheckButton(
                 label="Allow Drive (real pointer/keyboard)")
             self.allow_drive.set_active(settings.allow_drive)
-            box.append(self.allow_drive)
+            settings_page.append(self.allow_drive)
             self.autostart = Gtk.CheckButton(
                 label="Start the brain automatically")
             self.autostart.set_active(settings.autostart_brain)
-            box.append(self.autostart)
-            box.append(Gtk.Label(label="Accent colour (#rrggbb)", xalign=0))
+            settings_page.append(self.autostart)
+            self.floating = Gtk.CheckButton(
+                label="Floating companion overlay (off: thinking "
+                      "stays inside this window)")
+            self.floating.set_active(settings.floating_companion)
+            settings_page.append(self.floating)
+            settings_page.append(Gtk.Label(label="Accent colour (#rrggbb)", xalign=0))
             self.accent = Gtk.Entry(text=settings.accent)
-            box.append(self.accent)
+            settings_page.append(self.accent)
             save = Gtk.Button(label="Save settings")
             save.connect("clicked", lambda *_: self._save_settings())
-            box.append(save)
+            settings_page.append(save)
 
-            box.append(Gtk.Label(label="Setup checklist", xalign=0))
+            settings_page.append(Gtk.Label(label="Setup checklist", xalign=0))
             from .doctor import run_checks
             checks, _info = run_checks()
             checklist = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
@@ -359,10 +559,10 @@ def _main_gtk4() -> int:
             scroller.set_child(checklist)
             scroller.set_min_content_height(150)
             scroller.set_vexpand(True)
-            box.append(scroller)
+            settings_page.append(scroller)
 
             self.log = Gtk.Label(label="", xalign=0, wrap=True)
-            box.append(self.log)
+            main_page.append(self.log)
 
             if has_adw:
                 view = Adw.ToolbarView()
@@ -384,13 +584,23 @@ def _main_gtk4() -> int:
                 self._set_status(
                     "brain not reachable; run `swoop serve` or enable "
                     "auto-start")
-            self.companion.present()
+            if self.companion is not None:
+                self.companion.present()
 
         # ------------------------------------------------------------ ui
         def _set_status(self, text: str) -> None:
             self.status.set_text(text)
 
+        def _set_thinking(self, state: str) -> None:
+            self.panel.set_state(state)
+            self.thinking_state.set_text(self.panel.state_text)
+            if self.companion is not None:
+                self.companion.set_state(state)
+
         def _append_log(self, text: str) -> None:
+            self.panel.add_line(text)
+            self.thinking_log.set_text(self.panel.body_text)
+            self.thinking_target.set_text(self.panel.target)
             lines = (self.log.get_text() + "\n" + text).strip().splitlines()
             self.log.set_text("\n".join(lines[-8:]))
 
@@ -401,8 +611,15 @@ def _main_gtk4() -> int:
         def _save_settings(self) -> None:
             self.settings.mode = self._mode_value()
             self.settings.provider = self.provider.get_text().strip()
+            self.settings.decider = self.decider_entry.get_text().strip()
+            info = info_for(self._selected_vendor)
+            if info.base_url_field and self.base_entry.get_text().strip():
+                self.settings.provider_base_urls[
+                    self._selected_vendor] = \
+                    self.base_entry.get_text().strip()
             self.settings.allow_drive = self.allow_drive.get_active()
             self.settings.autostart_brain = self.autostart.get_active()
+            self.settings.floating_companion = self.floating.get_active()
             self.settings.accent = self.accent.get_text().strip() \
                 or self.settings.accent
             self.settings.save()
@@ -410,12 +627,11 @@ def _main_gtk4() -> int:
 
         def _save_key(self) -> None:
             key = self.key_entry.get_text().strip()
-            vendor = self.provider.get_text().split(":", 1)[0].strip()
-            if vendor == "claude-session":
+            vendor = self._selected_vendor
+            if not info_for(vendor).key_field_visible:
                 self.key_entry.set_text("")
                 self._append_log(
-                    "no API key needed: claude-session uses your "
-                    "Claude Code login (run `claude` once to log in)")
+                    "no API key needed for this provider")
                 return
             if key and vendor and store_key(vendor, key):
                 self.key_entry.set_text("")
@@ -425,19 +641,115 @@ def _main_gtk4() -> int:
                     "could not save key (secret-tool missing?); use an "
                     "environment variable instead")
 
+        # ------------------------------------------------------ providers
+        def _refresh_providers(self) -> None:
+            active_vendor, _ = split_config_string(
+                self.settings.provider)
+            for info in CATALOG:
+                _row, label = self._provider_rows[info.vendor]
+                mark = "\u25cf " if info.vendor == active_vendor else "\u25cb "
+                suffix = "  (active)" if info.vendor == active_vendor \
+                    else ""
+                label.set_text(f"{mark}{info.label} \u2014 "
+                               f"{info.description}{suffix}")
+            row, _label = self._provider_rows[self._selected_vendor]
+            self.provider_list.select_row(row)
+            info = info_for(self._selected_vendor)
+            self.model_preset.set_model(Gtk.StringList.new(
+                list(info.models)))
+            model = self.model_entry.get_text().strip()
+            if model not in info.models:
+                model = info.models[0]
+                self.model_entry.set_text(model)
+            self.model_preset.set_selected(info.models.index(model))
+            show_key = info.key_field_visible
+            self.key_label.set_visible(show_key)
+            self.key_entry.set_visible(show_key)
+            self.save_key_button.set_visible(show_key)
+            self.key_note.set_text(
+                "" if show_key else
+                "No API key for this provider: " + (
+                    "it uses your Claude Code login \u2014 run `claude` "
+                    "once to log in, then Link / Test."
+                    if info.kind == "session" else
+                    "it runs offline."))
+            self.base_label.set_visible(info.base_url_field)
+            self.base_entry.set_visible(info.base_url_field)
+            if info.base_url_field:
+                self.base_entry.set_text(default_base_url(
+                    info.vendor, self.settings.provider_base_urls))
+            self.provider_summary.set_text(
+                f"Provider: {self.settings.provider}")
+
+        def _provider_row_selected(self, _list, row) -> None:
+            if row is None:
+                return
+            for vendor, (candidate, _label) in \
+                    self._provider_rows.items():
+                if candidate is row:
+                    if vendor != self._selected_vendor:
+                        self._selected_vendor = vendor
+                        self.model_entry.set_text(
+                            info_for(vendor).models[0])
+                        self.link_result.set_text("")
+                        self._refresh_providers()
+                    return
+
+        def _model_preset_changed(self, dropdown, _param) -> None:
+            info = info_for(self._selected_vendor)
+            idx = dropdown.get_selected()
+            if 0 <= idx < len(info.models):
+                self.model_entry.set_text(info.models[idx])
+
+        def _link_provider(self) -> None:
+            vendor = self._selected_vendor
+            model = self.model_entry.get_text().strip()
+            key = self.key_entry.get_text().strip()
+            base = self.base_entry.get_text().strip()
+            if key and info_for(vendor).key_field_visible:
+                store_key(vendor, key)
+                self.key_entry.set_text("")
+            self.link_result.set_text("checking\u2026")
+
+            def work():
+                result = check_provider(vendor, model, key, base)
+                GLib.idle_add(self._link_done, result)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _link_done(self, result) -> bool:
+            self.link_result.set_text(result.text)
+            if result.ok:
+                self.provider_summary.set_text(
+                    f"Provider: {self.settings.provider} \u2014 linked \u2713")
+            return False
+
+        def _use_provider(self) -> None:
+            config = provider_config_string(
+                self._selected_vendor,
+                self.model_entry.get_text().strip())
+            self.provider.set_text(config)
+            self.settings.provider = config
+            self._save_settings()
+            self._refresh_providers()
+            self._append_log(f"active provider: {config}")
+            self._link_provider()
+
         def _send_text(self) -> None:
             text = self.entry.get_text().strip()
             if not text:
                 return
             self._save_settings()
-            self.companion.set_state("thinking")
+            self._set_thinking("thinking")
             self.client.send({"type": "run", "text": text,
                               "mode": self._mode_value(),
-                              "provider": self.provider.get_text().strip()})
+                              "provider": self.provider.get_text().strip(),
+                              "decider": self.decider_entry.get_text().strip(),
+                              "base_url": self.base_entry.get_text().strip()})
 
         def _talk_start(self) -> None:
             from .voice import Recorder
-            self.companion.set_state("listening")
+            self._set_thinking("listening")
             self._set_status("listening… release to send")
             self._recorder = Recorder(choice.audio)
             try:
@@ -453,21 +765,23 @@ def _main_gtk4() -> int:
                 wav = self._recorder.stop()
             except Exception as exc:
                 self._append_log(str(exc))
-                self.companion.set_state("error")
+                self._set_thinking("error")
                 return
             finally:
                 self._recorder = None
-            self.companion.set_state("thinking")
+            self._set_thinking("thinking")
             self._save_settings()
             self.client.send({
                 "type": "run", "mode": self._mode_value(),
                 "provider": self.provider.get_text().strip(),
+                "decider": self.decider_entry.get_text().strip(),
+                "base_url": self.base_entry.get_text().strip(),
                 "audio_b64": base64.b64encode(
                     wav.read_bytes()).decode()})
 
         def _stop(self) -> None:
             self.client.send({"type": "stop"})
-            self.companion.set_state("idle")
+            self._set_thinking("idle")
             self._set_status("stopped")
 
         def _key_pressed(self, _c, keyval, _code, state):
@@ -493,7 +807,7 @@ def _main_gtk4() -> int:
             kind = msg.get("type")
             if kind == "state":
                 state = msg.get("state", "idle")
-                self.companion.set_state(state)
+                self._set_thinking(state)
                 self._set_status(state + (
                     f" — {msg['summary']}" if msg.get("summary") else ""))
             elif kind == "say":
@@ -501,59 +815,52 @@ def _main_gtk4() -> int:
             elif kind == "transcript":
                 self._append_log(f"heard: {msg.get('text', '')}")
             elif kind == "command":
-                self.companion.set_state("working")
                 point = msg.get("point")
-                if point:
+                self.panel.add_command(msg.get("command", ""), point)
+                self._set_thinking("working")
+                self.thinking_log.set_text(self.panel.body_text)
+                self.thinking_target.set_text(self.panel.target)
+                if point and self.companion is not None:
                     self.companion.fly_to(int(point[0]), int(point[1]))
-                self._append_log(f"-> {msg.get('command', '')}")
             elif kind == "confirm":
                 self._confirm_pill(msg.get("command", ""),
                                    msg.get("reason", ""))
             elif kind == "result":
-                self.companion.set_state("done" if msg.get("done")
+                self._set_thinking("done" if msg.get("done")
                                          else "idle")
                 self._append_log(msg.get("summary", ""))
             elif kind == "error":
-                self.companion.set_state("error")
+                self._set_thinking("error")
                 self._append_log(f"error: {msg.get('error', '')}")
             return False
 
         def _confirm_pill(self, command: str, reason: str) -> None:
-            """Confirmation pill with countdown; default is Cancel."""
+            """Inline confirmation in the thinking panel; default Cancel."""
             countdown = max(1, self.settings.confirm_countdown_s)
-            dialog = Gtk.Window(title="Confirm", transient_for=self,
-                                modal=True)
-            dialog.set_decorated(False)
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            for margin in ("top", "bottom", "start", "end"):
-                getattr(box, f"set_margin_{margin}")(16)
-            label = Gtk.Label(
-                label=f"Risky action:\n{command}\n({reason})", wrap=True)
-            box.append(label)
-            timer_label = Gtk.Label(
-                label=f"Cancelling in {countdown}s unless you choose Now")
-            box.append(timer_label)
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            cancel = Gtk.Button(label="Cancel")
-            now = Gtk.Button(label="Now")
-            now.add_css_class("destructive-action")
-            row.append(cancel)
-            row.append(now)
-            box.append(row)
-            dialog.set_child(box)
-
+            self.panel.set_confirm(command, reason)
+            self.confirm_label.set_text(self.panel.confirm_text)
+            self.confirm_timer.set_text(
+                f"Cancelling in {countdown}s unless you choose Now")
+            self.confirm_box.set_visible(True)
             state = {"left": countdown, "done": False}
 
             def answer(allow: bool):
                 if state["done"]:
                     return
                 state["done"] = True
+                self.panel.clear_confirm()
+                self.confirm_box.set_visible(False)
                 self.client.send({"type": "confirm_answer",
                                   "allow": allow})
-                dialog.close()
 
-            cancel.connect("clicked", lambda *_: answer(False))
-            now.connect("clicked", lambda *_: answer(True))
+            # Rebind fresh handlers each time (disconnect old ids).
+            for button, allow in ((self.confirm_cancel, False),
+                                  (self.confirm_now, True)):
+                old = getattr(button, "_swoop_handler", None)
+                if old is not None:
+                    button.disconnect(old)
+                button._swoop_handler = button.connect(
+                    "clicked", lambda *_a, a=allow: answer(a))
 
             def tick() -> bool:
                 if state["done"]:
@@ -562,12 +869,12 @@ def _main_gtk4() -> int:
                 if state["left"] <= 0:
                     answer(False)
                     return False
-                timer_label.set_text(
-                    f"Cancelling in {state['left']}s unless you choose Now")
+                self.confirm_timer.set_text(
+                    f"Cancelling in {state['left']}s unless you "
+                    "choose Now")
                 return True
 
             GLib.timeout_add_seconds(1, tick)
-            dialog.present()
 
         def _on_close(self, *_):
             self.client.send({"type": "stop"})
@@ -632,12 +939,20 @@ def _main_gtk3() -> int:
     mode.set_active(0)
     log = Gtk.Label(label="", xalign=0, wrap=True)
 
+    panel = ThinkingPanel()
+
     def on_brain(msg):
+        if msg.get("type") == "command":
+            panel.add_command(msg.get("command", ""), msg.get("point"))
+            status.set_text(panel.state_text)
+            log.set_text(panel.body_text)
         if msg.get("type") in ("say", "result", "error"):
-            log.set_text(msg.get("text") or msg.get("summary")
-                         or msg.get("error", ""))
+            panel.add_line(msg.get("text") or msg.get("summary")
+                           or msg.get("error", ""))
+            log.set_text(panel.body_text)
         if msg.get("type") == "state":
-            status.set_text(msg.get("state", "idle"))
+            panel.set_state(msg.get("state", "idle"))
+            status.set_text(panel.state_text)
         if msg.get("type") == "confirm":
             client.send({"type": "confirm_answer", "allow": False})
             log.set_text("risky action declined (confirm in GTK4 app)")

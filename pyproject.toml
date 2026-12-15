@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swoop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Swoop — Talk, it clicks. Linux voice+screen agent."
 requires-python = ">=3.11"
 dependencies = []

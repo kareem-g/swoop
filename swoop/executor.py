@@ -14,8 +14,12 @@ via the frame->display scale.
 """
 from __future__ import annotations
 
+import os
+import re
+import shlex
 import subprocess
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 
 from .grammar import Command
@@ -144,27 +148,36 @@ class Executor:
         return self._execute_drive(cmd)
 
     def _launch_app(self, name: str) -> str:
-        """Launch a desktop app by display name or desktop-file id."""
+        """Launch a desktop app by (fuzzy) display name or desktop id.
+
+        Scans desktop files directly in every standard location --
+        including snap/flatpak export dirs that are missing from
+        XDG_DATA_DIRS in SSH/non-desktop sessions, which is how
+        open "Chromium" used to miss "Chromium Web Browser".
+        """
+        entry = find_desktop_app(name)
+        if entry is not None:
+            return launch_desktop_entry(entry)
+        # Fallback: Gio (covers anything the scan cannot see).
         wanted = name.strip().lower()
         try:
             import gi
             gi.require_version("Gio", "2.0")
             from gi.repository import Gio
-            apps = Gio.AppInfo.get_all()
-            exact = [a for a in apps
-                     if (a.get_display_name() or "").lower() == wanted
-                     or (a.get_id() or "").lower() == wanted
-                     or (a.get_id() or "").lower() == wanted + ".desktop"]
-            partial = [a for a in apps
-                       if wanted in (a.get_display_name() or "").lower()
-                       or wanted.replace(" ", "-")
-                       in (a.get_id() or "").lower()]
-            for app in exact + partial:
-                if app.should_show() and app.launch([], None):
+            scored = []
+            for app in Gio.AppInfo.get_all():
+                score = app_match_score(
+                    name, app.get_display_name() or "",
+                    app.get_id() or "", "", "")
+                if score > 0:
+                    if not app.should_show():
+                        score -= 25
+                    scored.append((score, app))
+            for _score, app in sorted(scored, key=lambda t: -t[0]):
+                if app.launch([], None):
                     return f"launched {app.get_display_name()}"
         except Exception:
             pass
-        # Fallback: gtk-launch by id-ish name.
         for candidate in (wanted.replace(" ", "-"),
                           "org.gnome." + wanted.replace(" ", "")):
             try:
@@ -398,6 +411,169 @@ def pointer_position(backend: str) -> tuple[int, int] | None:
     return None
 
 
+
+# ------------------------------------------------------------ app launching
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def app_match_score(wanted: str, name: str, app_id: str,
+                    keywords: str = "", exec_cmd: str = "") -> int:
+    """Fuzzy score for open "X" against a desktop entry. 0 = no match.
+
+    Exact name/id wins, then name prefix, then token containment
+    ("Chromium" -> "Chromium Web Browser"), then substring, then
+    keyword / executable basename matches.
+    """
+    want = _norm(wanted)
+    if not want:
+        return 0
+    name_n = _norm(name)
+    id_n = _norm(app_id.replace(".desktop", ""))
+    want_tokens = want.split()
+    if want == name_n or want == id_n:
+        return 100
+    if name_n.startswith(want + " ") or id_n.startswith(want + " "):
+        return 85
+    name_tokens = name_n.split()
+    if all(t in name_tokens for t in want_tokens):
+        return 75
+    if want in name_n or want in id_n:
+        return 65
+    if all(t in id_n.split() for t in want_tokens):
+        return 60
+    kw_tokens = _norm(keywords).split()
+    if all(t in kw_tokens for t in want_tokens):
+        return 45
+    exe = _norm(Path(shlex.split(exec_cmd)[0]).name) if exec_cmd.strip() else ""
+    if want == exe or all(t in exe.split() for t in want_tokens):
+        return 40
+    return 0
+
+
+@dataclass
+class DesktopEntry:
+    name: str
+    app_id: str
+    exec_cmd: str = ""
+    keywords: str = ""
+    no_display: bool = False
+    path: str = ""
+
+
+def desktop_app_dirs(environ: dict | None = None) -> list[Path]:
+    env = os.environ if environ is None else environ
+    dirs: list[Path] = []
+    home = Path(env.get("HOME") or Path.home())
+    data_home = env.get("XDG_DATA_HOME")
+    dirs.append(Path(data_home) / "applications" if data_home
+                else home / ".local/share/applications")
+    for base in (env.get("XDG_DATA_DIRS") or "").split(":"):
+        if base:
+            dirs.append(Path(base) / "applications")
+    # Standard locations that must be searched even when the session
+    # environment is incomplete (SSH, systemd user, cron).
+    dirs += [
+        home / ".local/share/flatpak/exports/share/applications",
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+    ]
+    seen, out = set(), []
+    for d in dirs:
+        if str(d) not in seen:
+            seen.add(str(d)); out.append(d)
+    return out
+
+
+def parse_desktop_file(path: Path) -> DesktopEntry | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    fields: dict[str, str] = {}
+    in_entry = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            in_entry = line == "[Desktop Entry]"
+            continue
+        if in_entry and "=" in line:
+            key, value = line.split("=", 1)
+            fields.setdefault(key.strip(), value.strip())
+    if fields.get("Type", "Application") != "Application":
+        return None
+    if fields.get("Hidden", "").lower() == "true":
+        return None
+    if not fields.get("Name") or not fields.get("Exec"):
+        return None
+    return DesktopEntry(
+        name=fields["Name"], app_id=path.name,
+        exec_cmd=fields["Exec"], keywords=fields.get("Keywords", ""),
+        no_display=fields.get("NoDisplay", "").lower() == "true",
+        path=str(path))
+
+
+def find_desktop_app(name: str, dirs: list[Path] | None = None,
+                     ) -> DesktopEntry | None:
+    best: tuple[int, DesktopEntry] | None = None
+    for directory in (dirs if dirs is not None else desktop_app_dirs()):
+        try:
+            files = sorted(directory.glob("*.desktop"))
+        except Exception:
+            continue
+        for path in files:
+            entry = parse_desktop_file(path)
+            if entry is None:
+                continue
+            score = app_match_score(name, entry.name, entry.app_id,
+                                    entry.keywords, entry.exec_cmd)
+            if score <= 0:
+                continue
+            if entry.no_display:
+                score -= 25
+            if best is None or score > best[0]:
+                best = (score, entry)
+    return best[1] if best and best[0] > 0 else None
+
+
+def launch_desktop_entry(entry: DesktopEntry) -> str:
+    # Prefer Gio with the exact file (handles snap/flatpak Exec
+    # wrappers and activation properly).
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+        app = Gio.DesktopAppInfo.new_from_filename(entry.path)
+        if app is not None and app.launch([], None):
+            return f"launched {entry.name}"
+    except Exception:
+        pass
+    argv = [a for a in shlex.split(entry.exec_cmd)
+            if not re.fullmatch(r"%[a-zA-Z]", a)]
+    if not argv:
+        raise RuntimeError(f"desktop entry {entry.app_id} has no Exec")
+    env = dict(os.environ)
+    # Snap/flatpak desktop dirs may be absent in this session; the
+    # launched app should still see a complete data path.
+    extra = "/var/lib/snapd/desktop:/var/lib/flatpak/exports/share"
+    env["XDG_DATA_DIRS"] = (env.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+                            + ":" + extra)
+    subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return f"launched {entry.name}"
+
+
+def clamp_to_stream(streams: list, stream_id, lx: int, ly: int):
+    for sid, _px, _py, w, h in streams:
+        if sid == stream_id:
+            return (min(max(lx, 0), max(w - 1, 0)),
+                    min(max(ly, 0), max(h - 1, 0)))
+    return lx, ly
+
+
 # --------------------------------------------------------------- portal input
 def pick_stream(streams: list, x: int, y: int):
     """Choose the portal stream containing desktop point (x, y).
@@ -578,9 +754,12 @@ class PortalInput:
         self._ensure()
         picked = pick_stream(self._streams, x, y)
         if picked is None:
-            sid, lx, ly = 0, x, y
-        else:
-            sid, lx, ly = picked
+            raise RuntimeError(
+                "portal session has no screen streams, so absolute "
+                "pointer motion cannot be addressed (stream 0 is "
+                "invalid); re-run and approve the screen-share "
+                "consent, or use the Mutter backend on GNOME")
+        sid, lx, ly = picked
         self._call("NotifyPointerMotionAbsolute", self._GLib.Variant(
             "(oa{sv}udd)", (self._session, {}, sid,
                             float(lx), float(ly))))
@@ -727,6 +906,7 @@ class MutterInput:
         if picked is None:
             raise RuntimeError("mutter: no monitor streams")
         stream, lx, ly = picked
+        lx, ly = clamp_to_stream(self._streams, stream, lx, ly)
         self._notify("NotifyPointerMotionAbsolute",
                      self._GLib.Variant("(sdd)",
                                         (stream, float(lx), float(ly))))

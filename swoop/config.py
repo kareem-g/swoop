@@ -44,15 +44,19 @@ def runs_dir() -> Path:
 @dataclass
 class Settings:
     provider: str = "demo:scripted"       # vendor:model
+    provider_base_urls: dict = field(default_factory=dict)  # vendor->url
     decider: str = ""                     # empty = same as provider
     mode: str = "dry-run"                 # dry-run | background | drive
     allow_drive: bool = False             # separate opt-in for real pointer
     autostart_brain: bool = True
+    floating_companion: bool = False  # opt-in overlay; thinking lives in-app
     accent: str = "#7c5cff"
     target_app: str = ""                  # AT-SPI app name for Background
     exclude_apps: list = field(default_factory=list)
     max_turns: int = 40
     max_commands_per_turn: int = 40
+    max_run_seconds: float = 180.0   # overall wall-clock budget per run
+    max_actions: int = 40            # overall injected-action budget
     confirm_countdown_s: int = 5
 
     @classmethod

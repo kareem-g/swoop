@@ -15,18 +15,22 @@ from .config import Settings, runs_dir
 
 
 def _print_event(kind: str, payload: dict) -> None:
+    # flush=True everywhere: piped output must stream live, and a
+    # killed run must not lose the events it already produced.
     if kind == "say":
-        print(f"swoop: {payload.get('text', '')}")
+        print(f"swoop: {payload.get('text', '')}", flush=True)
     elif kind == "command":
-        print(f"  -> {payload.get('command', '')}")
+        print(f"  -> {payload.get('command', '')}", flush=True)
     elif kind == "blocked":
         print(f"  !! blocked {payload.get('command', '')}: "
-              f"{payload.get('reason', '')}")
+              f"{payload.get('reason', '')}", flush=True)
     elif kind == "error":
         print(f"  !! {payload.get('command', '')}: "
-              f"{payload.get('error', '')}")
-    elif kind == "state" and payload.get("state") == "paused":
-        print(f"swoop: {payload.get('summary', 'paused')}")
+              f"{payload.get('error', '')}", flush=True)
+    elif kind == "state" and payload.get("state") in ("paused", "done",
+                                                      "idle"):
+        if payload.get("summary"):
+            print(f"swoop: {payload.get('summary', '')}", flush=True)
 
 
 def _cli_confirm(cmd, risk) -> bool:
@@ -39,16 +43,22 @@ def _cli_confirm(cmd, risk) -> bool:
 
 
 def _run_agent(request: str, mode: str, provider: str | None,
-               decider: str | None, synthetic: bool = False) -> int:
+               decider: str | None, synthetic: bool = False,
+               max_seconds: float | None = None,
+               max_actions: int | None = None) -> int:
     from .agent import build_agent
     from .safety import EscListener, StopControl
 
     settings = Settings.load()
+    if max_seconds:
+        settings.max_run_seconds = max_seconds
+    if max_actions:
+        settings.max_actions = max_actions
     if mode == "drive":
         if not settings.allow_drive:
             print("Drive is off. Enable 'Allow Drive' in `swoop gui` "
                   "settings first — real pointer/keyboard control is a "
-                  "separate opt-in.", file=sys.stderr)
+                  "separate opt-in.", file=sys.stderr, flush=True)
             return 2
         control = StopControl()
         esc = EscListener(control)
@@ -58,7 +68,7 @@ def _run_agent(request: str, mode: str, provider: str | None,
                   "the GUI provides its own Esc-Esc). Run "
                   "`swoop doctor`.", file=sys.stderr)
             return 2
-        print("LIVE Drive mode. Esc twice stops everything.")
+        print("LIVE Drive mode. Esc twice stops everything.", flush=True)
     else:
         control = StopControl()
         esc = None
@@ -70,7 +80,7 @@ def _run_agent(request: str, mode: str, provider: str | None,
     finally:
         if esc is not None:
             esc.stop()
-    print(f"\n{'Done' if state.done else 'Stopped'}: {state.summary}")
+    print(f"\n{'Done' if state.done else 'Stopped'}: {state.summary}", flush=True)
     return 0 if state.done else 1
 
 
@@ -81,7 +91,7 @@ def cmd_doctor(_args) -> int:
 
 
 def cmd_demo(_args) -> int:
-    print("Swoop demo — scripted, offline, dry-run. Nothing is clicked.\n")
+    print("Swoop demo — scripted, offline, dry-run. Nothing is clicked.\n", flush=True)
     return _run_agent("Type my grocery list into the notes app",
                       mode="dry-run", provider="demo:scripted",
                       decider=None, synthetic=True)
@@ -107,9 +117,9 @@ def cmd_run(args) -> int:
     request = args.text or ""
     if args.voice_file:
         from .voice import transcribe
-        print(f"Transcribing {args.voice_file} ...")
+        print(f"Transcribing {args.voice_file} ...", flush=True)
         request = transcribe(args.voice_file)
-        print(f"heard: {request}")
+        print(f"heard: {request}", flush=True)
     elif args.voice:
         from .backends import choose_backends, probe_env
         from .decider import Decider
@@ -117,10 +127,10 @@ def cmd_run(args) -> int:
         from .voice import record_seconds, transcribe
         choice = choose_backends(probe_env())
         seconds = args.voice_seconds
-        print(f"Listening for {seconds:.0f}s — speak now ...")
+        print(f"Listening for {seconds:.0f}s — speak now ...", flush=True)
         wav = record_seconds(choice.audio, seconds)
         request = transcribe(wav)
-        print(f"heard: {request}")
+        print(f"heard: {request}", flush=True)
         try:
             provider = Provider(ProviderSpec.parse(
                 args.provider or settings.provider))
@@ -128,17 +138,19 @@ def cmd_run(args) -> int:
             provider = None
         decider = Decider(provider)
         if not decider.ask("for_me", request).answer:
-            print("That did not sound addressed to Swoop; not acting.")
+            print("That did not sound addressed to Swoop; not acting.", flush=True)
             return 0
         if not decider.ask("complete", request).answer:
-            print("That sounded cut off; say it again in full.")
+            print("That sounded cut off; say it again in full.", flush=True)
             return 0
     if not request:
         print("Nothing to do: pass --text, --voice, or --voice-file.",
-              file=sys.stderr)
+              file=sys.stderr, flush=True)
         return 2
     return _run_agent(request, mode=mode, provider=args.provider,
-                      decider=args.decider)
+                      decider=args.decider,
+                      max_seconds=getattr(args, "timeout", None),
+                      max_actions=getattr(args, "max_actions", None))
 
 
 def cmd_serve(args) -> int:
@@ -160,7 +172,7 @@ def cmd_replay(args) -> int:
     if path.is_dir():
         runs = sorted(path.glob("*.jsonl"))
         if not runs:
-            print(f"no run logs in {path}")
+            print(f"no run logs in {path}", flush=True)
             return 1
         path = runs[-1]
     print(replay_table(load_run(path)))
@@ -192,7 +204,7 @@ def cmd_bench(args) -> int:
     settings = Settings.load()
     spec_text = args.provider or settings.provider
     provider = Provider(ProviderSpec.parse(spec_text))
-    print(f"provider: {spec_text}")
+    print(f"provider: {spec_text}", flush=True)
     started = time.monotonic()
     first = None
     chars = 0
@@ -219,7 +231,7 @@ def cmd_capture(args) -> int:
     from .screen import Screen
     choice = choose_backends(probe_env())
     if choice.capture == "none":
-        print("no capture backend; run `swoop doctor`", file=sys.stderr)
+        print("no capture backend; run `swoop doctor`", file=sys.stderr, flush=True)
         return 1
     frame = Screen(choice.capture).capture()
     print(f"captured {frame.width}x{frame.height} "
@@ -227,7 +239,7 @@ def cmd_capture(args) -> int:
           + (" (masked)" if frame.masked else ""))
     if args.out:
         Path(args.out).write_bytes(frame.png)
-        print(f"saved to {args.out}")
+        print(f"saved to {args.out}", flush=True)
     return 0
 
 
@@ -261,6 +273,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="vendor:model, e.g. openai:gpt-5-mini")
     run.add_argument("--decider", default=None)
     run.add_argument("--target-app", default="")
+    run.add_argument("--timeout", type=float, default=None,
+                     help="overall run budget in seconds (default 180)")
+    run.add_argument("--max-actions", type=int, default=None,
+                     help="overall action budget (default 40)")
     run.add_argument("--exclude-app", action="append", default=[],
                      help="blank frames while this app is in front")
 
@@ -285,6 +301,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Line-buffer even when piped/redirected: a killed run must not
+    # lose every event it already produced.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     handlers = {"doctor": cmd_doctor, "demo": cmd_demo, "run": cmd_run,
@@ -296,8 +319,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return handlers[args.command](args)
     except KeyboardInterrupt:
-        print("\ninterrupted")
+        print("\ninterrupted", flush=True)
         return 130
+    except Exception as exc:
+        from .providers import ProviderError
+        if isinstance(exc, ProviderError):
+            print(f"swoop: {exc}", file=sys.stderr, flush=True)
+            return 1
+        raise
 
 
 if __name__ == "__main__":

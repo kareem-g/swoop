@@ -592,3 +592,307 @@ class ClaudeSessionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveTestFixesTest(unittest.TestCase):
+    """Regressions from the 2026-12-15 youtube.com live run."""
+
+    def test_open_fuzzy_matching(self):
+        from swoop.executor import (DesktopEntry, app_match_score,
+                                    find_desktop_app, parse_desktop_file)
+        # "Chromium" must match "Chromium Web Browser" (snap entry).
+        self.assertGreater(app_match_score(
+            "Chromium", "Chromium Web Browser",
+            "chromium_chromium.desktop", "", "/snap/bin/chromium %U"), 0)
+        self.assertEqual(app_match_score(
+            "Text Editor", "Text Editor", "org.gnome.TextEditor.desktop"),
+            100)
+        self.assertEqual(app_match_score(
+            "Chromium", "Firefox", "firefox.desktop"), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp)
+            (apps / "chromium_chromium.desktop").write_text(
+                "[Desktop Entry]\nType=Application\n"
+                "Name=Chromium Web Browser\nExec=/snap/bin/chromium %U\n"
+                "Keywords=web;browser;\n")
+            (apps / "chromium_daemon.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Chromium Daemon\n"
+                "Exec=/snap/bin/chromium --daemon\nNoDisplay=true\n")
+            (apps / "org.gnome.TextEditor.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Text Editor\n"
+                "Exec=gnome-text-editor %U\n")
+            entry = find_desktop_app("Chromium", dirs=[apps])
+            self.assertEqual(entry.name, "Chromium Web Browser")
+            self.assertEqual(find_desktop_app("text editor",
+                                              dirs=[apps]).name,
+                             "Text Editor")
+            self.assertIsNone(find_desktop_app("Nonexistent App",
+                                               dirs=[apps]))
+            parsed = parse_desktop_file(apps / "chromium_daemon.desktop")
+            self.assertTrue(parsed.no_display)
+
+    def test_backend_gnome_detection_without_desktop_env(self):
+        from swoop.backends import choose_backends, probe_env
+        # SSH-style env: no XDG_CURRENT_DESKTOP, session desktop only.
+        env = probe_env({"WAYLAND_DISPLAY": "wayland-0",
+                         "XDG_SESSION_DESKTOP": "ubuntu"},
+                        which=lambda name: "/usr/bin/" + name)
+        choice = choose_backends(env, portal=True, mutter=True)
+        self.assertEqual(choice.input, "mutter")
+        # Even with no desktop hints at all, a reachable Mutter wins
+        # over the portal (stream-less portal sessions reject motion).
+        env2 = probe_env({"WAYLAND_DISPLAY": "wayland-0"},
+                         which=lambda name: "" if name == "grim"
+                         else "/usr/bin/" + name)
+        self.assertEqual(env2.compositor, "unknown")
+        choice2 = choose_backends(env2, portal=True, mutter=True)
+        self.assertEqual(choice2.input, "mutter")
+
+    def test_portal_move_without_streams_errors_clearly(self):
+        from swoop.executor import PortalInput, clamp_to_stream
+        portal = PortalInput()
+        portal._session = "/session"      # pretend session exists
+        portal._streams = []
+        with self.assertRaises(RuntimeError) as ctx:
+            portal.move(100, 100)
+        self.assertIn("no screen streams", str(ctx.exception))
+        streams = [("/s1", 0, 0, 1920, 1080),
+                   ("/s2", 1920, 0, 2560, 1440)]
+        self.assertEqual(clamp_to_stream(streams, "/s2", 9999, -5),
+                         (2559, 0))
+
+    def _agent_with_script(self, turns, **settings_kw):
+        from swoop.agent import Agent
+        from swoop.config import Settings
+        from swoop.decider import Decider
+        from swoop.executor import Executor
+        from swoop.providers import ProviderSpec
+        from swoop.safety import StopControl
+
+        class StubProvider:
+            spec = ProviderSpec.parse("demo:scripted")
+            last_transport_ms = 0.0
+
+            def __init__(self):
+                self.turns = list(turns)
+
+            def stream(self, turn):
+                lines = self.turns.pop(0) if self.turns else []
+                for line in lines:
+                    yield line + "\n"
+
+        settings = Settings(**settings_kw)
+        return Agent(settings, StubProvider(), Decider(None),
+                     Executor(mode="dry-run"), None, StopControl(),
+                     lambda cmd, risk: False, synthetic=True)
+
+    def test_blocked_done_accepted(self):
+        agent = self._agent_with_script([[
+            'done "It redirected to a Google sign-in page; verify '
+            'your identity with a phone prompt or SMS code. '
+            'This needs you."']])
+        state = agent.run("open youtube")
+        self.assertTrue(state.done)
+        self.assertTrue(state.blocked)
+        self.assertIn("Blocked — needs you", state.summary)
+
+    def test_cross_turn_repeat_guard(self):
+        turn = ["press ctrl+l", 'type "youtube.com\\n"']
+        agent = self._agent_with_script([turn] * 10, max_turns=10)
+        state = agent.run("open youtube")
+        self.assertFalse(state.done)
+        self.assertIn("same steps repeated for 3 turns", state.summary)
+
+    def test_action_budget_stops_run(self):
+        agent = self._agent_with_script(
+            [["click 10 10", "click 20 20", "click 30 30",
+              "click 40 40"]], max_actions=2, max_run_seconds=600)
+        state = agent.run("click things")
+        self.assertIn("action budget of 2", state.summary)
+
+    def test_cli_events_flush(self):
+        import io
+        from swoop import cli
+
+        class FlushRecorder(io.StringIO):
+            flushes = 0
+
+            def flush(self):
+                self.flushes += 1
+                super().flush()
+
+        recorder = FlushRecorder()
+        old = cli.sys.stdout
+        cli.sys.stdout = recorder
+        try:
+            cli._print_event("command", {"command": "click 1 2"})
+        finally:
+            cli.sys.stdout = old
+        self.assertIn("click 1 2", recorder.getvalue())
+        self.assertGreaterEqual(recorder.flushes, 1)
+
+    def test_capture_if_changed_and_wait_changed(self):
+        from swoop.screen import Screen, synthetic_frame
+        frames = [synthetic_frame(1280, 720).png,
+                  synthetic_frame(1280, 720).png]
+        # Second frame differs: blank vs synthetic drawing.
+        from swoop.screen import _blank_png
+        frames[1] = _blank_png(1280, 720)
+        screen = Screen("portal")
+        grabs = iter(frames + frames[1:])
+        screen._grab = lambda: next(grabs)
+        first = screen.capture()
+        self.assertIsNotNone(first)
+        changed = screen.capture_if_changed()
+        self.assertIsNotNone(changed)   # was always None (self-diff)
+        screen2 = Screen("portal")
+        seq = iter([frames[0], frames[0], frames[1]])
+        screen2._grab = lambda: next(seq)
+        screen2.capture()
+        self.assertTrue(screen2.wait_changed(timeout_s=2.0))
+
+
+class ProviderCatalogTest(unittest.TestCase):
+    def test_catalog_and_config_strings(self):
+        from swoop.provider_catalog import (CATALOG, info_for,
+                                           provider_config_string,
+                                           split_config_string)
+        vendors = [i.vendor for i in CATALOG]
+        self.assertEqual(vendors, ["claude-session", "anthropic",
+                                   "openai", "gemini", "openrouter",
+                                   "ollama", "lmstudio", "vllm",
+                                   "openai-compatible", "demo"])
+        self.assertEqual(provider_config_string("claude-session", ""),
+                         "claude-session:sonnet")
+        self.assertEqual(provider_config_string("anthropic", "x"),
+                         "anthropic:x")
+        self.assertEqual(split_config_string("ollama:qwen2.5vl"),
+                         ("ollama", "qwen2.5vl"))
+        self.assertEqual(split_config_string("bogus:thing"),
+                         ("demo", "scripted"))
+        # Key field visibility rules.
+        self.assertFalse(info_for("claude-session").key_field_visible)
+        self.assertFalse(info_for("demo").key_field_visible)
+        self.assertTrue(info_for("anthropic").key_field_visible)
+        self.assertTrue(info_for("ollama").key_field_visible)
+        self.assertTrue(info_for("openai-compatible").base_url_field)
+        self.assertFalse(info_for("openai").base_url_field)
+
+    def test_link_check_mapping_with_mocks(self):
+        import urllib.error
+        from swoop.provider_catalog import check_provider
+        from swoop.providers import SessionStatus
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        ok = check_provider("openai", key="k",
+                            opener=lambda req: Resp())
+        self.assertTrue(ok.ok)
+        self.assertIn("linked", ok.text)
+        self.assertNotIn("k", ok.text.split("linked")[0][-2:])
+
+        def denied(req):
+            raise urllib.error.HTTPError(req.full_url, 401, "no", {}, None)
+
+        bad = check_provider("anthropic", key="secret-value",
+                             opener=denied)
+        self.assertFalse(bad.ok)
+        self.assertIn("key rejected", bad.text)
+        self.assertNotIn("secret-value", bad.text)
+
+        def down(req):
+            raise urllib.error.URLError("refused")
+
+        unreach = check_provider("ollama", opener=down)
+        self.assertFalse(unreach.ok)
+        self.assertIn("unreachable", unreach.text)
+
+        no_key = check_provider("openai", key="",
+                                opener=lambda req: Resp())
+        # env may provide a key in some environments; only assert the
+        # no-key wording when it actually took that path.
+        if not no_key.ok:
+            self.assertIn("no API key", no_key.text)
+
+        ready = check_provider(
+            "claude-session",
+            session_status=lambda: SessionStatus(
+                "ready", "logged in via Claude Code (pro plan)"))
+        self.assertTrue(ready.ok)
+        logged_out = check_provider(
+            "claude-session",
+            session_status=lambda: SessionStatus("logged-out", "x"))
+        self.assertFalse(logged_out.ok)
+        self.assertIn("not logged in", logged_out.text)
+        self.assertTrue(check_provider("demo").ok)
+
+    def test_thinking_panel_state(self):
+        from swoop.gui import ThinkingPanel
+        panel = ThinkingPanel()
+        panel.set_state("thinking")
+        panel.add_command("click 10 20", point=[100, 200])
+        self.assertEqual(panel.state, "working")
+        self.assertIn("-> click 10 20", panel.body_text)
+        self.assertEqual(panel.target, "target 100,200")
+        panel.set_confirm("press enter", "sends")
+        self.assertIn("Risky action", panel.confirm_text)
+        panel.clear_confirm()
+        self.assertEqual(panel.confirm_text, "")
+        panel.set_state("bogus")
+        self.assertEqual(panel.state, "idle")
+
+    def test_provider_error_plain_not_traceback(self):
+        from swoop import cli
+        from swoop.providers import ProviderError
+
+        def boom(_args):
+            raise ProviderError("Claude session call failed. detail")
+
+        old = cli.cmd_demo
+        cli.cmd_demo = boom
+        try:
+            code = cli.main(["demo"])
+        finally:
+            cli.cmd_demo = old
+        self.assertEqual(code, 1)
+
+
+class BrainClientTimeoutTest(unittest.TestCase):
+    def test_reader_socket_has_no_idle_timeout(self):
+        # Regression: connect timeout stayed on the socket, reader
+        # died after 3s idle, GUI thinking panel never updated.
+        import swoop.gui as gui
+
+        class FakeSock:
+            timeout = "unset"
+
+            def sendall(self, data):
+                pass
+
+            def recv(self, n):
+                return b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+
+            def settimeout(self, value):
+                self.timeout = value
+
+        fake = FakeSock()
+        old = gui.socket.create_connection
+        gui.socket.create_connection = lambda addr, timeout=3: fake
+        try:
+            client = gui.BrainClient(lambda msg: None)
+            # Reader thread will block on recv returning handshake
+            # bytes; make recv raise after connect instead.
+            fake.recv = lambda n: (_ for _ in ()).throw(OSError("x")) \
+                if fake.timeout is None else \
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+            self.assertTrue(client.connect())
+            self.assertIsNone(fake.timeout)
+        finally:
+            gui.socket.create_connection = old

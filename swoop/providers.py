@@ -546,8 +546,12 @@ class Provider:
                         encoding="utf-8", errors="replace")
                 except Exception:
                     pass
-                raise ProviderError(plain_session_error(
-                    raw or getattr(self, "_session_error", "")))
+                detail = raw or getattr(self, "_session_error", "")
+                if not detail.strip():
+                    detail = (f"the Claude Code CLI exited with code "
+                              f"{proc.returncode} and no message "
+                              "(transient session failure; try again)")
+                raise ProviderError(plain_session_error(detail))
             if getattr(self, "_session_error", "") and \
                     not getattr(self, "_session_yielded", False):
                 raise ProviderError(plain_session_error(

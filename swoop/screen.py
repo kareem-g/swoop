@@ -70,9 +70,12 @@ def downscale(png: bytes, max_width: int = 1600) -> bytes:
         return png
     img = Image.open(io.BytesIO(png)).convert("RGB")
     ratio = max_width / img.width
-    img = img.resize((max_width, max(1, int(img.height * ratio))))
+    # BILINEAR + low compression: this runs every turn on multi-MP
+    # frames; LANCZOS + optimize cost ~1s for no planner benefit.
+    img = img.resize((max_width, max(1, int(img.height * ratio))),
+                     Image.BILINEAR)
     out = io.BytesIO()
-    img.save(out, format="PNG", optimize=True)
+    img.save(out, format="PNG", compress_level=1)
     return out.getvalue()
 
 
@@ -143,18 +146,75 @@ class Screen:
 
     def capture_if_changed(self, threshold: float = 0.001) -> Frame | None:
         """Change gate: None when the screen is (nearly) identical."""
+        previous = self._last_frame
         frame = self.capture()
         digest = hashlib.sha256(frame.png).hexdigest()
         if digest == self._last_hash:
             return None
-        # Cheap perceptual check when Pillow exists: mean abs diff of a
-        # tiny thumbnail. Without Pillow, exact-hash change is the gate.
-        if self._last_frame is not None and not frame.masked:
-            diff = self._thumb_diff(self._last_frame.png, frame.png)
+        # Compare against the PREVIOUS frame. (This used to read
+        # self._last_frame after capture() had already replaced it,
+        # so the diff was always zero and every feedback wait ran
+        # to its deadline.)
+        if previous is not None and not frame.masked:
+            diff = self._thumb_diff(previous.png, frame.png)
             if diff is not None and diff < threshold:
                 return None
         self._last_hash = digest
         return frame
+
+    def wait_changed(self, timeout_s: float = 0.9) -> bool:
+        """Wait until the screen visibly changes, fast path.
+
+        Polls raw grabs reduced straight to a 64x36 thumbnail -- no
+        full downscale/PNG-encode per poll -- and returns as soon as
+        the thumbnail moves. Used for the post-action feedback clock.
+        """
+        started = time.monotonic()
+        baseline = None
+        if self._last_frame is not None:
+            baseline = self._thumb(self._last_frame.png)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                thumb = self._thumb(self._grab())
+            except Exception:
+                return False
+            if thumb is None:
+                # No Pillow: one full change-gated capture.
+                try:
+                    return self.capture_if_changed() is not None
+                except Exception:
+                    return False
+            if baseline is None:
+                baseline = thumb
+            elif self._thumb_bytes_diff(baseline, thumb) >= 0.001:
+                return True
+            # A portal grab alone can take ~0.8s; one unchanged grab
+            # that long after the action is verdict enough. Polling
+            # again just doubles the feedback clock.
+            if time.monotonic() - started >= min(timeout_s, 0.5):
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    @staticmethod
+    def _thumb(png: bytes) -> bytes | None:
+        try:
+            from PIL import Image
+        except Exception:
+            return None
+        try:
+            img = Image.open(io.BytesIO(png)).convert("L").resize((64, 36))
+            return img.tobytes()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _thumb_bytes_diff(a: bytes, b: bytes) -> float:
+        if len(a) != len(b) or not a:
+            return 1.0
+        return sum(abs(x - y) for x, y in zip(a, b)) / (len(a) * 255)
 
     @staticmethod
     def _thumb_diff(a: bytes, b: bytes) -> float | None:

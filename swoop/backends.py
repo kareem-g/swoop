@@ -43,7 +43,13 @@ def probe_env(environ: dict | None = None, which=shutil.which) -> Environment:
             session = "wayland"
         elif env.get("DISPLAY"):
             session = "x11"
-    desktop = (env.get("XDG_CURRENT_DESKTOP") or "").lower()
+    # SSH / systemd-user / cron sessions often lack XDG_CURRENT_DESKTOP
+    # even though they attach to a GNOME desktop; fall back to the
+    # other session variables before giving up on compositor identity.
+    desktop = (env.get("XDG_CURRENT_DESKTOP")
+               or env.get("XDG_SESSION_DESKTOP")
+               or env.get("DESKTOP_SESSION")
+               or env.get("GDMSESSION") or "").lower()
     has_display = bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
     if session == "wayland":
         if "gnome" in desktop:
@@ -96,7 +102,11 @@ class BackendChoice:
 
 def mutter_available(env: Environment, which=shutil.which) -> bool:
     """GNOME Mutter RemoteDesktop reachable on the session bus."""
-    if not (env.is_wayland and env.compositor == "gnome"):
+    # Do not gate on the desktop name string: if Mutter answers on
+    # the session bus, it is GNOME whatever the environment claims.
+    # (Gating on it sent SSH-launched runs to the portal backend,
+    # whose stream-less sessions reject absolute pointer motion.)
+    if not env.is_wayland:
         return False
     if not which("gdbus"):
         return False

@@ -21,7 +21,7 @@ and Swoop executes each line the moment it lands — under a safety gate,
 with dry-run as the default everywhere.
 
 - **Voice or text in.** Hold Ctrl+Space (or the Talk button), say what
-  you want, watch the companion swoop to the target and act.
+  you want, watch the in-app thinking panel stream each command as it acts.
 - **Continuous screen sense.** Change-gated, downscaled, timestamped
   frames; multi-display aware; excluded apps are blanked, never sent.
 - **Streamed execution.** Commands dispatch line-by-line while the
@@ -41,7 +41,7 @@ with dry-run as the default everywhere.
 ## Try it in 60 seconds
 
 ```sh
-tar xzf swoop-0.2.0.tar.gz && cd swoop-0.2.0
+tar xzf swoop-0.2.1.tar.gz && cd swoop-0.2.1
 ./install.sh          # user-local, no elevated rights, Python 3.11+
 swoop doctor          # what works here + fix commands for the rest
 swoop demo            # scripted offline dry-run — no key, no network
@@ -82,6 +82,17 @@ AppImage build script, and an optional systemd user unit for the brain
 
 Uninstall: `./uninstall.sh` (add `--purge` to also drop settings/logs).
 
+## The app window
+
+One window, three tabs. **Main** holds the thinking panel inside the
+app itself: current state (idle/listening/thinking/working/paused/
+error/done), the streamed command lines as they dispatch, the current
+target, and inline confirmation for risky actions — no separate
+overlay window by default (a floating companion is an opt-in setting).
+**Providers** is where you choose and link a model (below).
+**Settings** holds Drive opt-in, brain auto-start, accent, and the
+setup checklist.
+
 ## Models
 
 Address models as `vendor:model`. No vendor SDKs — thin HTTP clients,
@@ -99,6 +110,15 @@ streamed responses.
 | `vllm` | `vllm:Qwen/Qwen2.5-VL-7B` | local, none |
 | `openai-compatible` | `openai-compatible:my-model` | `SWOOP_COMPAT_API_KEY` |
 | `demo` | `demo:scripted` | offline scripted |
+
+**Linking from the GUI:** open the **Providers** tab, pick a
+provider from the list, choose a model preset (or type one), paste an
+API key if that provider needs one (stored in the system keyring,
+never in a file; hidden for session/demo/local), set a base URL where
+shown, then **Link / Test** for a real check (linked ✓ / not logged
+in / key rejected / unreachable) and **Use this provider** to make it
+active. The decider model is selectable there too. The current
+provider and link state show at the top of the window.
 
 Base URLs override per vendor, e.g. `SWOOP_OLLAMA_BASE_URL`.
 `--decider vendor:model` picks a separate (usually faster) model for
@@ -161,6 +181,12 @@ done "..."               finished, with a summary
 - **Esc twice within a second stops everything** and releases held
   keys/buttons. CLI `--live` refuses to start without a working
   Esc-Esc listener.
+- **Blocked means hand over.** Sign-in, identity verification,
+  captcha, password or payment walls end the run with a plain
+  "Blocked — needs you" summary instead of retrying around them.
+  Runs also have a budget (default 180s / 40 actions,
+  `--timeout` / `--max-actions`) and a repeat guard, so a looping
+  planner stops with a report instead of hanging.
 - **Your input wins.** Moving the mouse yourself pauses Drive/Dry-run
   (takeover).
 - **Coordinates are sanity-checked** against the frame; accessibility

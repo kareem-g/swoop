@@ -17,7 +17,10 @@ QUESTIONS = {
     "complete": "Does this request sound complete and actionable as-is, "
                 "rather than cut off mid-thought?",
     "done": "Given the request and the latest screen description, is the "
-            "task finished?",
+            "task finished? A task that is blocked on something only "
+            "the user can do (sign-in, identity verification, captcha, "
+            "password, payment confirmation) also counts as finished "
+            "for the agent: answer true so it stops and hands over.",
     "risky": "Would the next action be hard to undo (send, delete, buy, "
              "pay, submit, publish)?",
     "stale": "Does the screen look unchanged/stale compared with before, "
@@ -44,6 +47,18 @@ _TRAILING_CUT = re.compile(
 _RISKY = re.compile(
     r"\b(send|delete|buy|purchase|pay|checkout|submit|publish|erase|"
     r"transfer|withdraw|discard)\b", re.IGNORECASE)
+BLOCKED_WORDS = re.compile(
+    r"\b(sign[- ]?in|log[- ]?in|verify your identity|verification|"
+    r"captcha|password|two[- ]factor|2fa|sms code|phone prompt|"
+    r"needs you|user action|payment confirmation|blocked)\b",
+    re.IGNORECASE)
+
+
+def looks_blocked(text: str) -> bool:
+    """Done summary says a human must act before anything can proceed."""
+    return bool(BLOCKED_WORDS.search(text or ""))
+
+
 _DONE_WORDS = re.compile(
     r"\b(done|finished|complete|saved|sent|success|all set)\b",
     re.IGNORECASE)
@@ -67,7 +82,8 @@ def heuristic(kind: str, text: str, options: list[str] | None = None) -> Decisio
             return Decision(False, "heuristic", "too short")
         return Decision(not _TRAILING_CUT.search(text), "heuristic")
     if kind == "done":
-        return Decision(bool(_DONE_WORDS.search(text)), "heuristic")
+        return Decision(bool(_DONE_WORDS.search(text))
+                        or looks_blocked(text), "heuristic")
     if kind == "risky":
         return Decision(bool(_RISKY.search(text)), "heuristic")
     if kind == "stale":

@@ -13,10 +13,10 @@ from typing import Callable
 
 from . import atspi
 from .config import Settings, runs_dir
-from .decider import Decider
+from .decider import Decider, looks_blocked
 from .executor import Executor, pointer_position
 from .grammar import GRAMMAR_HELP, Command, LineSplitter, ParseError, parse_line
-from .providers import Provider, ProviderSpec, Turn
+from .providers import Provider, ProviderError, ProviderSpec, Turn
 from .safety import Risk, StopControl, assess
 from .screen import Frame, Screen, crop, synthetic_frame
 from .timing import ActionTiming, RunLog
@@ -42,6 +42,10 @@ For a list, type it in ONE type command with \n between items (about
 8-12 items with quantities is plenty), then done on the next turn once
 you see it. When the task is visibly complete in the screenshot, reply
 done "..." and nothing else. Do not repeat a step that already worked.
+If the screen is blocked on sign-in, identity verification, a
+captcha, a password or payment confirmation, reply done "..." once,
+explaining exactly what the user must do, and stop: never retry
+around an account or verification wall.
 
 """ + GRAMMAR_HELP
 
@@ -60,6 +64,7 @@ class AgentState:
     history: list = field(default_factory=list)   # [(role, text)]
     summary: str = ""
     done: bool = False
+    blocked: bool = False   # finished because only the user can proceed
 
 
 # confirm(cmd, risk) -> True to proceed. Events: on_event(kind, payload)
@@ -85,6 +90,10 @@ class Agent:
         self.state = AgentState()
         self._inspect_crop: bytes | None = None
         self._last_pointer: tuple | None = None
+        self._run_started = 0.0
+        self._actions_done = 0
+        self._turn_sequences: list[tuple] = []
+        self._current_sequence: list[str] = []
 
     # -------------------------------------------------------------- helpers
     def _emit(self, kind: str, **payload) -> None:
@@ -125,6 +134,20 @@ class Agent:
             return False
         return abs(pos[0] - expected[0]) > 6 or abs(pos[1] - expected[1]) > 6
 
+    def _budget_exceeded(self) -> str:
+        """Plain-words reason when the run budget is spent, else ''."""
+        limit_s = float(getattr(self.settings, "max_run_seconds", 180) or 0)
+        if limit_s and self._run_started and \
+                time.monotonic() - self._run_started > limit_s:
+            return (f"stopped: run budget of {limit_s:.0f}s reached "
+                    f"after {self._actions_done} actions; "
+                    "raise max_run_seconds to allow longer runs")
+        limit_a = int(getattr(self.settings, "max_actions", 40) or 0)
+        if limit_a and self._actions_done >= limit_a:
+            return (f"stopped: action budget of {limit_a} reached; "
+                    "raise max_actions to allow longer runs")
+        return ""
+
     # ------------------------------------------------------------------ run
     def run(self, request: str) -> AgentState:
         self.state.request = request
@@ -132,6 +155,9 @@ class Agent:
                      provider=str(self.provider.spec),
                      mode=self.executor.mode)
         self._emit("state", state="thinking", request=request)
+        self._run_started = time.monotonic()
+        self._actions_done = 0
+        self._turn_sequences = []
         try:
             for turn_no in range(1, self.settings.max_turns + 1):
                 if self.control.stopped:
@@ -140,13 +166,41 @@ class Agent:
                 if not self.control.wait_if_paused():
                     self.state.summary = self.control.reason
                     break
+                budget = self._budget_exceeded()
+                if budget:
+                    self.state.summary = budget
+                    self._emit("state", state="idle", summary=budget)
+                    break
                 finished = self._turn(turn_no, log)
                 if finished or self.state.done:
+                    break
+                # Cross-turn repeat guard: the same effective command
+                # sequence three turns running means the planner is
+                # looping (e.g. re-typing a URL at a sign-in wall).
+                seq = tuple(self._current_sequence)
+                if seq:
+                    self._turn_sequences.append(seq)
+                if len(self._turn_sequences) >= 3 and \
+                        self._turn_sequences[-1] == \
+                        self._turn_sequences[-2] == \
+                        self._turn_sequences[-3]:
+                    self.state.summary = (
+                        "stopped: the same steps repeated for 3 turns "
+                        f"({'; '.join(seq)}); the screen is probably "
+                        "waiting on you or the approach is not working")
+                    self._emit("state", state="idle",
+                               summary=self.state.summary)
                     break
             else:
                 self.state.summary = (
                     f"stopped after {self.settings.max_turns} turns "
                     "without a done command")
+        except ProviderError as exc:
+            # Plain hand-over, never a traceback: the run log and the
+            # UI both get the reason.
+            self.state.summary = f"stopped: {exc}"
+            self._emit("state", state="error", summary=self.state.summary)
+            self._emit("error", command="", error=str(exc))
         finally:
             self.executor.release_all()
             log.finish(self.state.summary or "finished")
@@ -156,6 +210,7 @@ class Agent:
         return self.state
 
     def _turn(self, turn_no: int, log: RunLog) -> bool:
+        self._current_sequence = []
         frame, observation_ms = self._observe()
         elements = self._elements()
         self.executor.elements = elements
@@ -215,6 +270,9 @@ class Agent:
         for chunk in self.provider.stream(turn):
             if self.control.stopped:
                 break
+            if self._budget_exceeded():
+                self.state.summary = self._budget_exceeded()
+                break
             for line in splitter.feed(chunk):
                 if handle(line):
                     finished = True
@@ -251,6 +309,9 @@ class Agent:
         if cmd is None:
             return False
         produced.append(cmd.raw)
+        if cmd.verb not in ("wait", "say", "note", "done", "inspect"):
+            self._current_sequence.append(cmd.raw)
+            self._actions_done += 1
         timing = ActionTiming(command=cmd.raw, turn=turn_no,
                               observation_ms=observation_ms,
                               transport_ms=transport_ms,
@@ -343,18 +404,30 @@ class Agent:
         # Feedback clock: how long until the screen settles/changes.
         feedback_started = time.monotonic()
         if self.screen is not None and not self.synthetic and result.injected:
-            deadline = feedback_started + 1.5
-            while time.monotonic() < deadline:
-                try:
-                    if self.screen.capture_if_changed() is not None:
-                        break
-                except Exception:
-                    break
-                time.sleep(0.08)
+            # Short settle, then return the moment the screen moves.
+            # wait_changed polls thumbnails only; the old loop did a
+            # full capture+encode per poll and compared the frame to
+            # itself, so it always burned ~2.7s after every action.
+            time.sleep(0.12)
+            try:
+                self.screen.wait_changed(timeout_s=0.9)
+            except Exception:
+                pass
         timing.feedback_ms = (time.monotonic() - feedback_started) * 1000
         log.action(timing)
 
         if cmd.verb == "done":
+            if looks_blocked(str(cmd.args[0])):
+                # Legitimate hand-over: sign-in / verification /
+                # captcha / payment needs the user. Accept at once
+                # instead of verifier-rejecting into a retry loop.
+                self.state.done = True
+                self.state.blocked = True
+                self.state.summary = ("Blocked — needs you: "
+                                      + str(cmd.args[0]))
+                self._emit("state", state="done",
+                           summary=self.state.summary)
+                return True
             if self.executor.mode != "dry-run" and not self.synthetic \
                     and self.screen is not None:
                 try:
@@ -365,13 +438,21 @@ class Agent:
                         f"Claimed summary: {cmd.args[0]}\n"
                         "Look at the screenshot: is the requested result "
                         "actually visible and complete (not typed into a "
-                        "wrong app or an existing file)?",
+                        "wrong app or an existing file)? If the screen "
+                        "is blocked on sign-in, identity verification, "
+                        "captcha, a password or payment confirmation "
+                        "that only the user can complete, answer true: "
+                        "the agent is finished and must hand over.",
                         image_png=fresh.png)
                     if not verdict.answer:
                         self.state.notes.append(
-                            "done rejected by verifier: result not "
-                            "visible in a new empty document; press "
-                            "ctrl+n, type the list once there, then done")
+                            "done rejected by verifier: the requested "
+                            "result is not visible on screen yet; look "
+                            "at the screenshot, fix what is missing "
+                            "(do not repeat steps that already worked), "
+                            "then done. If the screen needs the user "
+                            "(sign-in/verification/captcha/payment), "
+                            "say so in done and stop.")
                         self._emit("state", state="working",
                                    summary="not verified done yet")
                         return False

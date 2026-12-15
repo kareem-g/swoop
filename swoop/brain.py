@@ -167,6 +167,11 @@ class BrainSession:
             self.send({"type": kind, **payload})
 
         try:
+            from .provider_catalog import apply_base_urls
+            apply_base_urls(settings.provider_base_urls)
+            if message.get("base_url") and message.get("provider"):
+                vendor = str(message["provider"]).split(":", 1)[0]
+                apply_base_urls({vendor: message["base_url"]})
             agent = build_agent(
                 settings, mode, self._confirm, on_event,
                 provider_text=message.get("provider") or None,
