@@ -463,7 +463,8 @@ class MuseAgentClient:
 def muse_agent_status(endpoint: str, token: str = "",
                       opener=None) -> str:
     """Link/Test: one muse_status call -> plain summary (no secrets)."""
-    client = MuseAgentClient(endpoint, token, timeout=15.0,
+    # muse_status talks to the agent gateway; it can take a while.
+    client = MuseAgentClient(endpoint, token, timeout=90.0,
                               opener=opener)
     value = client.call_tool("muse_status")
     if isinstance(value, dict):
