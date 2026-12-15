@@ -160,6 +160,24 @@ def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
         "" if session.state == "ready" else
         "install Claude Code, run `claude`, log in once, then set "
         "the model to claude-session:sonnet — no API key needed"))
+    # Muse (agent) delegation: endpoint + token presence only --
+    # doctor never prints the token and does not call the agent.
+    try:
+        from .config import get_key
+        from .provider_catalog import default_base_url
+        endpoint = default_base_url("muse-agent",
+                                    settings.provider_base_urls)
+        has_token = bool(get_key("muse-agent"))
+        checks.append(Check(
+            "muse agent", bool(endpoint and has_token),
+            f"endpoint: {endpoint or 'not set'}; bearer token: "
+            + ("present" if has_token else "missing")
+            + " (optional: only needed for muse-agent delegation)",
+            "" if has_token else
+            "save the muse-mcp bearer token in the Providers tab "
+            "(keyring) or set SWOOP_MUSE_AGENT_TOKEN"))
+    except Exception as exc:
+        checks.append(Check("muse agent", False, str(exc)))
     add("init", True,
         "systemd user session present (optional unit available)"
         if has_systemd_user() else

@@ -980,7 +980,8 @@ class ProviderCatalogTest(unittest.TestCase):
         self.assertEqual(vendors, ["claude-session", "anthropic",
                                    "openai", "gemini", "openrouter",
                                    "ollama", "lmstudio", "vllm",
-                                   "openai-compatible", "demo"])
+                                   "openai-compatible", "muse-agent",
+                                   "demo"])
         self.assertEqual(provider_config_string("claude-session", ""),
                          "claude-session:sonnet")
         self.assertEqual(provider_config_string("anthropic", "x"),
@@ -1322,3 +1323,207 @@ class SessionDeciderDefaultTest(unittest.TestCase):
                             synthetic=True)
         self.assertIsNone(agent.decider.provider)
         agent.provider.close()
+
+
+class MuseAgentTest(unittest.TestCase):
+    """Mock streamable-HTTP MCP server: initialize/call/SSE/errors."""
+
+    def _serve(self, sse=False, fail_tool=False):
+        import http.server
+        import threading
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                seen.append({
+                    "method": payload.get("method"),
+                    "params": payload.get("params") or {},
+                    "auth": self.headers.get("Authorization"),
+                    "session": self.headers.get("Mcp-Session-Id"),
+                })
+                if self.headers.get("Authorization") != "Bearer tok-123":
+                    body = b'{"error":"unauthorized"}'
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                method = payload.get("method")
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-03-26",
+                              "capabilities": {},
+                              "serverInfo": {"name": "mock"}}
+                elif payload["params"].get("name") == "muse_status":
+                    result = {"content": [{"type": "text", "text":
+                                json.dumps({"identity": "Dune",
+                                            "sessions": [1, 2]})}]}
+                elif fail_tool:
+                    result = {"isError": True, "content": [
+                        {"type": "text", "text": "boom tok-123"}]}
+                else:
+                    result = {"content": [{"type": "text", "text":
+                                json.dumps({
+                                    "ok": True, "sent": True,
+                                    "reply": {"text": "task done, "
+                                              "list is open"}})}]}
+                message = {"jsonrpc": "2.0", "id": payload.get("id"),
+                           "result": result}
+                if sse:
+                    body = ("event: message\ndata: "
+                            + json.dumps(message) + "\n\n").encode()
+                    ctype = "text/event-stream"
+                else:
+                    body = json.dumps(message).encode()
+                    ctype = "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Mcp-Session-Id", "sess-1")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                 Handler)
+        threading.Thread(target=server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(),
+                                 server.server_close()))
+        url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+        return url, seen
+
+    def _env(self, url):
+        old = {k: os.environ.get(k) for k in
+               ("SWOOP_MUSE_AGENT_BASE_URL", "SWOOP_MUSE_AGENT_TOKEN",
+                "SWOOP_MUSE_AGENT_WAIT")}
+        os.environ.update(SWOOP_MUSE_AGENT_BASE_URL=url,
+                          SWOOP_MUSE_AGENT_TOKEN="tok-123",
+                          SWOOP_MUSE_AGENT_WAIT="5")
+
+        def restore():
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+
+    def test_mcp_client_json_and_session(self):
+        url, seen = self._serve()
+        client = providers.MuseAgentClient(url, "tok-123")
+        value = client.call_tool("muse_status")
+        self.assertEqual(value["identity"], "Dune")
+        self.assertEqual([s["method"] for s in seen],
+                         ["initialize", "notifications/initialized",
+                          "tools/call"])
+        # Session id issued at initialize is carried afterwards.
+        self.assertEqual(seen[2]["session"], "sess-1")
+        self.assertTrue(all(s["auth"] == "Bearer tok-123"
+                            for s in seen))
+
+    def test_mcp_client_sse_and_status_summary(self):
+        url, _seen = self._serve(sse=True)
+        summary = providers.muse_agent_status(url, "tok-123")
+        self.assertIn("reachable", summary)
+        self.assertIn("Dune", summary)
+        self.assertNotIn("tok-123", summary)
+
+    def test_mcp_client_auth_and_tool_errors_plain(self):
+        url, _seen = self._serve(fail_tool=True)
+        with self.assertRaises(providers.ProviderError) as ctx:
+            providers.MuseAgentClient(url, "wrong").call_tool(
+                "muse_status")
+        self.assertIn("rejected the bearer token", str(ctx.exception))
+        with self.assertRaises(providers.ProviderError) as ctx:
+            providers.MuseAgentClient(url, "tok-123").call_tool(
+                "muse_send", {"message": "x"})
+        self.assertIn("boom", str(ctx.exception))
+        self.assertNotIn("tok-123", str(ctx.exception))
+
+    def test_parse_and_reply_shapes(self):
+        sse = ('data: {"jsonrpc":"2.0","method":"ping"}\n'
+               'data: {"jsonrpc":"2.0","id":2,"result":{"a":1}}\n')
+        self.assertEqual(
+            providers.parse_mcp_response(sse, "text/event-stream")
+            ["result"], {"a": 1})
+        self.assertEqual(providers.muse_reply_text(
+            {"ok": True, "reply": {"text": " hi "}}), ("hi", ""))
+        _reply, error = providers.muse_reply_text(
+            {"ok": False, "sent": True,
+             "error": {"code": "TIMEOUT", "message": "no reply"}})
+        self.assertEqual(error, "no reply")
+
+    def test_delegate_sends_whole_task_with_thread(self):
+        url, seen = self._serve()
+        self._env(url)
+        provider = providers.Provider(
+            providers.ProviderSpec.parse("muse-agent:swoop-thread"))
+        reply = provider.delegate("open notes", mode="background")
+        self.assertIn("task done", reply)
+        call = [s for s in seen if s["method"] == "tools/call"][0]
+        args = call["params"]["arguments"]
+        self.assertEqual(call["params"]["name"], "muse_send")
+        self.assertEqual(args["thread"], "swoop-thread")
+        self.assertIn("open notes", args["message"])
+        self.assertIn("background", args["message"])
+        self.assertEqual(args["wait_seconds"], 5.0)
+
+    def test_agent_dry_run_refuses_and_drive_delegates(self):
+        from swoop.agent import build_agent
+        from swoop.config import Settings
+        url, seen = self._serve()
+        self._env(url)
+        dry = build_agent(Settings(), "dry-run",
+                          confirm=lambda c, r: True,
+                          provider_text="muse-agent:default",
+                          synthetic=True)
+        state = dry.run("open notes")
+        self.assertTrue(state.done)
+        self.assertTrue(state.blocked)
+        self.assertIn("dry-run cannot preview", state.summary)
+        self.assertEqual(seen, [])   # nothing was sent
+        self.assertIsNone(dry.decider.provider)
+
+        live = build_agent(Settings(), "background",
+                           confirm=lambda c, r: True,
+                           provider_text="muse-agent:default",
+                           synthetic=True)
+        state = live.run("open notes")
+        self.assertTrue(state.done)
+        self.assertIn("task done", state.summary)
+        calls = [s for s in seen if s["method"] == "tools/call"]
+        self.assertEqual(len(calls), 1)
+        # default thread: no thread argument (main chat)
+        self.assertNotIn("thread",
+                         calls[0]["params"]["arguments"])
+
+    def test_catalog_and_link_check(self):
+        from swoop.provider_catalog import (check_provider, info_for,
+                                           provider_config_string)
+        info = info_for("muse-agent")
+        self.assertEqual(info.label, "Muse (agent)")
+        self.assertTrue(info.key_field_visible)
+        self.assertTrue(info.base_url_field)
+        self.assertEqual(provider_config_string("muse-agent", ""),
+                         "muse-agent:default")
+        no_token = check_provider("muse-agent", key="",
+                                  agent_status=lambda b, k: "x")
+        # env may hold a token in some environments
+        if not no_token.ok:
+            self.assertIn("bearer token", no_token.text)
+        ok = check_provider(
+            "muse-agent", key="tok-123",
+            base_url="https://example.invalid/mcp",
+            agent_status=lambda b, k: "Muse agent reachable")
+        self.assertTrue(ok.ok)
+        self.assertNotIn("tok-123", ok.text)

@@ -22,6 +22,7 @@ ENV_KEYS = {
     "lmstudio": "LMSTUDIO_API_KEY",
     "vllm": "VLLM_API_KEY",
     "openai-compatible": "SWOOP_COMPAT_API_KEY",
+    "muse-agent": "SWOOP_MUSE_AGENT_TOKEN",
 }
 LOCAL_VENDORS = {"ollama", "lmstudio", "vllm", "demo", "claude-session"}
 
@@ -124,6 +125,14 @@ def store_key(vendor: str, key: str) -> bool:
 def key_source(vendor: str) -> str:
     if vendor == "claude-session":
         return "not needed (Claude login via Claude Code CLI)"
+    if vendor == "muse-agent":
+        env_name = ENV_KEYS[vendor]
+        if os.environ.get(env_name):
+            return f"bearer token from environment ({env_name})"
+        if get_key(vendor):
+            return "bearer token in Secret Service"
+        return "missing (set SWOOP_MUSE_AGENT_TOKEN or save it " \
+               "in the Providers tab)"
     env_name = ENV_KEYS.get(vendor, "")
     if env_name and os.environ.get(env_name):
         return f"environment ({env_name})"

@@ -7,6 +7,8 @@ Address a model as `vendor:model`, e.g.
   vllm:Qwen/Qwen2.5-VL-7B      openai-compatible:my-model
   claude-session:sonnet        (your Claude login, via the Claude Code
                                 CLI subprocess; no API key needed)
+  muse-agent:default           (whole-task delegation to a Muse
+                                agent over MCP; model = thread alias/id)
   demo:scripted                (offline, scripted, no key, no network)
 
 Responses stream; the agent dispatches each command line as it completes.
@@ -43,6 +45,9 @@ DEFAULT_BASE = {
     "lmstudio": "http://127.0.0.1:1234/v1",
     "vllm": "http://127.0.0.1:8000/v1",
     "openai-compatible": "http://127.0.0.1:8080/v1",
+    # Streamable-HTTP MCP endpoint of a muse-mcp server. Override with
+    # SWOOP_MUSE_AGENT_BASE_URL or the Providers tab endpoint field.
+    "muse-agent": "https://monitor.minicode.si/muse-mcp/mcp",
 }
 VENDORS = tuple(DEFAULT_BASE) + ("claude-session", "demo")
 # Vendors speaking the OpenAI chat-completions dialect.
@@ -227,6 +232,270 @@ def _http_stream(url: str, headers: dict, body: dict,
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ProviderError(scrub(f"provider unreachable: {exc}",
                                   [key])) from None
+
+
+# --------------------------------------------------------------------------
+# Muse agent provider: whole-task delegation over MCP.
+#
+# This is NOT a planner model and NOT a model API. A muse-mcp server
+# exposes the Muse agent itself (muse_status / muse_threads /
+# muse_send / muse_history) over streamable HTTP. muse_send is text
+# only -- there is no way to attach a screenshot frame -- so Swoop
+# cannot drive it turn by turn. Instead Swoop hands the WHOLE task
+# to the agent in one muse_send; the agent controls this machine
+# with its own tools (SSH, capture, Swoop's own MCP server, ...)
+# and replies with a summary. Swoop injects nothing itself.
+# The bearer token comes from the keyring / SWOOP_MUSE_AGENT_TOKEN
+# and is never logged.
+# --------------------------------------------------------------------------
+
+MUSE_AGENT_WAIT_S = 600.0
+
+
+def parse_mcp_response(body: str, content_type: str = "") -> dict:
+    """One streamable-HTTP MCP response body -> JSON-RPC dict.
+
+    Servers answer either plain JSON or an SSE stream of
+    `data: {...}` lines; for SSE the last JSON-RPC message carrying
+    a result/error wins."""
+    text = (body or "").strip()
+    if not text:
+        return {}
+    if "text/event-stream" in content_type or \
+            text.startswith(("data:", "event:", ":")):
+        found: dict = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                message = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(message, dict) and (
+                    "result" in message or "error" in message):
+                found = message
+        return found
+    try:
+        message = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return message if isinstance(message, dict) else {}
+
+
+def mcp_result_value(message: dict, token: str = ""):
+    """JSON-RPC tools/call message -> the tool's return value.
+
+    Prefers structuredContent; else joins text content blocks and
+    JSON-decodes when the text is JSON. Raises ProviderError with
+    plain words on JSON-RPC or tool errors."""
+    if not isinstance(message, dict) or not message:
+        raise ProviderError("Muse agent endpoint returned no MCP "
+                            "response; check the endpoint URL")
+    error = message.get("error")
+    if isinstance(error, dict) and error:
+        detail = str(error.get("message") or error)[:300]
+        raise ProviderError(scrub(
+            f"Muse agent MCP error: {detail}", [token]))
+    result = message.get("result")
+    if not isinstance(result, dict):
+        return result
+    texts = []
+    for block in result.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            texts.append(str(block.get("text") or ""))
+    joined = "\n".join(t for t in texts if t).strip()
+    if result.get("isError"):
+        raise ProviderError(scrub(
+            f"Muse agent tool failed: {joined[:300] or 'no detail'}",
+            [token]))
+    if isinstance(result.get("structuredContent"), (dict, list)):
+        return result["structuredContent"]
+    if joined:
+        try:
+            return json.loads(joined)
+        except json.JSONDecodeError:
+            return joined
+    return result
+
+
+def muse_reply_text(value) -> tuple[str, str]:
+    """muse_send return value -> (reply_text, error_text).
+
+    Shape: {"ok": true, "reply": {"text": ...}} on success;
+    {"ok": false, "error": {"code": "TIMEOUT", ...}} when the task
+    was dispatched but no reply arrived inside wait_seconds."""
+    if isinstance(value, str):
+        return value.strip(), ""
+    if not isinstance(value, dict):
+        return "", "Muse agent returned an unexpected reply shape"
+    reply = value.get("reply")
+    if isinstance(reply, dict) and str(reply.get("text") or "").strip():
+        return str(reply["text"]).strip(), ""
+    if isinstance(reply, str) and reply.strip():
+        return reply.strip(), ""
+    for field in ("text", "message", "response"):
+        if str(value.get(field) or "").strip():
+            return str(value[field]).strip(), ""
+    error = value.get("error")
+    if isinstance(error, dict) and error:
+        return "", str(error.get("message") or error.get("code")
+                       or "Muse agent reported an error")
+    if value.get("sent"):
+        return "", ("task dispatched to the Muse agent but no reply "
+                    "arrived before the wait ended; it may still be "
+                    "working -- check the Muse thread")
+    return "", "Muse agent reply had no text"
+
+
+class MuseAgentClient:
+    """Minimal streamable-HTTP MCP client (stdlib only).
+
+    initialize -> notifications/initialized -> tools/call, carrying
+    the Mcp-Session-Id header when the server issues one. `opener`
+    is injectable for tests: opener(request, timeout) -> response
+    with .status, .headers, .read()."""
+
+    def __init__(self, endpoint: str, token: str = "",
+                 timeout: float = 30.0, opener=None) -> None:
+        self.endpoint = (endpoint or "").strip()
+        self.token = token or ""
+        self.timeout = timeout
+        self._opener = opener
+        self._session_id = ""
+        self._next_id = 0
+        self._initialized = False
+
+    def _post(self, payload: dict, timeout: float) -> dict:
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        request = urllib.request.Request(
+            self.endpoint, data=json.dumps(payload).encode(),
+            headers=headers, method="POST")
+        open_fn = self._opener or (
+            lambda req, t: urllib.request.urlopen(req, timeout=t))
+        try:
+            with open_fn(request, timeout) as response:
+                session = ""
+                try:
+                    session = response.headers.get(
+                        "Mcp-Session-Id", "") or ""
+                except Exception:
+                    session = ""
+                if session:
+                    self._session_id = session
+                body = response.read().decode("utf-8", "replace")
+                content_type = ""
+                try:
+                    content_type = response.headers.get(
+                        "Content-Type", "") or ""
+                except Exception:
+                    pass
+                return parse_mcp_response(body, content_type)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise ProviderError(
+                    "Muse agent endpoint rejected the bearer token "
+                    f"(HTTP {exc.code}); check the token in the "
+                    "Providers tab / SWOOP_MUSE_AGENT_TOKEN") from None
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            raise ProviderError(scrub(
+                f"Muse agent endpoint HTTP {exc.code}: {detail}",
+                [self.token])) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ProviderError(scrub(
+                f"Muse agent endpoint unreachable: {exc}",
+                [self.token])) from None
+
+    def _rpc(self, method: str, params: dict,
+             timeout: float | None = None) -> dict:
+        self._next_id += 1
+        return self._post(
+            {"jsonrpc": "2.0", "id": self._next_id,
+             "method": method, "params": params},
+            self.timeout if timeout is None else timeout)
+
+    def initialize(self) -> dict:
+        message = self._rpc("initialize", {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "swoop", "version": "1"},
+        })
+        result = message.get("result")
+        if not isinstance(result, dict):
+            # Surface the real error instead of marching on.
+            mcp_result_value(message, self.token)
+            raise ProviderError("Muse agent endpoint did not "
+                                "complete MCP initialize")
+        try:
+            self._post({"jsonrpc": "2.0",
+                        "method": "notifications/initialized"},
+                       self.timeout)
+        except ProviderError:
+            pass    # some servers 202/404 the notification; fine
+        self._initialized = True
+        return result
+
+    def call_tool(self, name: str, arguments: dict | None = None,
+                  timeout: float | None = None):
+        if not self.endpoint:
+            raise ProviderError("no Muse agent endpoint set; add "
+                                "one in the Providers tab")
+        if not self._initialized:
+            self.initialize()
+        message = self._rpc(
+            "tools/call",
+            {"name": name, "arguments": arguments or {}}, timeout)
+        return mcp_result_value(message, self.token)
+
+
+def muse_agent_status(endpoint: str, token: str = "",
+                      opener=None) -> str:
+    """Link/Test: one muse_status call -> plain summary (no secrets)."""
+    client = MuseAgentClient(endpoint, token, timeout=15.0,
+                              opener=opener)
+    value = client.call_tool("muse_status")
+    if isinstance(value, dict):
+        identity = value.get("identity") or value.get("name") or ""
+        if isinstance(identity, dict):
+            identity = identity.get("name") or ""
+        sessions = value.get("sessions")
+        count = len(sessions) if isinstance(sessions, list) else None
+        bits = [str(identity)] if identity else []
+        if count is not None:
+            bits.append(f"{count} session(s)")
+        return "Muse agent reachable" + (
+            f" ({', '.join(bits)})" if bits else "")
+    return "Muse agent reachable"
+
+
+def muse_delegation_message(task: str, mode: str) -> str:
+    return (
+        "Swoop on this Linux machine is delegating a task to you, "
+        "the Muse agent. You control the machine yourself with your "
+        "own tools (SSH to it, screen capture, Swoop's MCP server, "
+        "shell -- whatever you have); Swoop injects no input itself "
+        "in this mode and sends no screenshots.\n"
+        f"Swoop mode: {mode} (the user enabled this mode in the app; "
+        "background = no pointer movement expected, drive = real "
+        "pointer/keyboard control is allowed).\n"
+        f"Task: {task}\n"
+        "Do the task, verify the result, then reply with a short "
+        "summary of what you did and what is now on screen. If you "
+        "are blocked on sign-in, verification, a password, payment, "
+        "or anything only the user can do, stop and say exactly "
+        "what the user must do.")
 
 
 # --------------------------------------------------------------------------
@@ -626,6 +895,15 @@ class Provider:
         if self.spec.vendor == "claude-session":
             yield from self._session_stream(turn)
             return
+        if self.spec.vendor == "muse-agent":
+            # Whole-task delegation, not a planner turn: the agent
+            # reply becomes one say + one done line.
+            reply = self.delegate(turn.user_text, mode="drive")
+            summary = " ".join(reply.split())[:600] or \
+                "Muse agent finished without a summary."
+            yield f"say {json.dumps('Muse agent: ' + summary[:240])}\n"
+            yield f"done {json.dumps(summary)}\n"
+            return
         url, headers, body = build_request(self.spec, turn, self.key)
         started = time.monotonic()
         first = True
@@ -641,6 +919,78 @@ class Provider:
         """Non-streaming convenience (decider questions)."""
         turn = Turn(system=system, user_text=user_text)
         return "".join(self.stream(turn)).strip()
+
+    # ------------------------------------------------------ muse-agent
+    @property
+    def muse_thread(self) -> str | None:
+        model = (self.spec.model or "").strip()
+        return None if model in ("", "default", "main") else model
+
+    def muse_client(self, timeout: float = 30.0) -> MuseAgentClient:
+        return MuseAgentClient(self.spec.base_url, self.key,
+                                timeout=timeout)
+
+    def delegate(self, task: str, mode: str = "drive") -> str:
+        """Hand the whole task to the Muse agent; return its reply.
+
+        One muse_send, long wait, status lines while waiting. Esc /
+        stop abandons the wait gracefully (the agent may keep
+        working server-side; Swoop just stops waiting)."""
+        import threading
+        wait_s = float(os.environ.get("SWOOP_MUSE_AGENT_WAIT",
+                                      MUSE_AGENT_WAIT_S))
+        arguments: dict = {
+            "message": muse_delegation_message(task, mode),
+            "wait_seconds": wait_s,
+        }
+        if self.muse_thread:
+            arguments["thread"] = self.muse_thread
+        started = time.monotonic()
+        self._status("delegating to the Muse agent…")
+        outcome: dict = {}
+
+        def work() -> None:
+            try:
+                outcome["value"] = self.muse_client(
+                    timeout=wait_s + 60).call_tool(
+                        "muse_send", arguments, timeout=wait_s + 60)
+            except BaseException as exc:  # surfaced on the main thread
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        last_status = started
+        while worker.is_alive():
+            if self._stop_check is not None and self._stop_check():
+                self.last_timing = {
+                    "provider_total_ms": round(
+                        (time.monotonic() - started) * 1000, 1),
+                    "delegated": True, "abandoned": True}
+                raise ProviderError(
+                    "stopped waiting for the Muse agent (it may "
+                    "still be working; check the Muse thread)")
+            worker.join(timeout=0.5)
+            now = time.monotonic()
+            if worker.is_alive() and now - last_status >= 15:
+                last_status = now
+                self._status(
+                    "Muse agent is working… "
+                    f"({int(now - started)}s)")
+        self.last_transport_ms = (time.monotonic() - started) * 1000
+        self.last_timing = {
+            "provider_total_ms": round(self.last_transport_ms, 1),
+            "delegated": True}
+        if "error" in outcome:
+            error = outcome["error"]
+            if isinstance(error, ProviderError):
+                raise error
+            raise ProviderError(scrub(
+                f"Muse agent delegation failed: {error}",
+                [self.key])) from None
+        reply, error_text = muse_reply_text(outcome.get("value"))
+        if error_text:
+            raise ProviderError(scrub(error_text, [self.key]))
+        return reply
 
     def _demo_stream(self) -> Iterator[str]:
         idx = min(self._demo_turn, len(DEMO_SCRIPT) - 1)

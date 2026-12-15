@@ -116,6 +116,7 @@ streamed responses.
 | `lmstudio` | `lmstudio:local-model` | local, none |
 | `vllm` | `vllm:Qwen/Qwen2.5-VL-7B` | local, none |
 | `openai-compatible` | `openai-compatible:my-model` | `SWOOP_COMPAT_API_KEY` |
+| `muse-agent` | `muse-agent:default` | bearer token (see below) |
 | `demo` | `demo:scripted` | offline scripted |
 
 **Linking from the GUI:** open the **Providers** tab, pick a
@@ -156,6 +157,36 @@ One warm CLI process serves a whole run, with the screenshot sent
 inline — no fresh process or file-read round-trip per turn. Voice transcription uses a local whisper.cpp /
 faster-whisper when present, else an OpenAI-compatible transcription
 endpoint (`SWOOP_STT_BASE_URL`).
+
+### Delegate to your Muse agent (`muse-agent`)
+
+Not a model API — the agent itself. If you run a muse-mcp
+server that exposes your Muse agent over streamable HTTP
+(`muse_status` / `muse_send` /
+`muse_history`), Swoop can hand it the **whole task**:
+
+1. Open the **Providers** tab, pick **Muse (agent)**.
+2. Set the **MCP endpoint** (your muse-mcp URL), paste its
+   **bearer token** (keyring only, or `SWOOP_MUSE_AGENT_TOKEN`),
+   and set the **thread** — `default` for the main chat, or a
+   side-chat alias/id (the "model" field: `muse-agent:<thread>`).
+3. **Link / Test** runs a real `muse_status` check, then
+   **Use this provider**.
+
+Honest limits, by design: `muse_send` is text-only, so there is
+no screenshot-frame streaming and no per-command dispatch — Swoop
+sends one delegation message and waits (up to 10 minutes,
+`SWOOP_MUSE_AGENT_WAIT` to change) while the Muse agent controls
+this machine with its own tools (SSH, capture, Swoop's own MCP
+server, …) and replies with a summary, which Swoop shows as the
+result. Swoop injects no input itself in this mode, so latency is
+agent latency, not planner latency. **Dry-run refuses to
+delegate** (nothing is sent — another agent's actions cannot be
+previewed); Background and Drive both delegate, with the mode
+named in the message. Esc/stop abandons the wait; the agent may
+keep working server-side. Bring your own muse-mcp endpoint and
+token — the shipped default endpoint is the author's server and
+will reject your token.
 
 ## Command grammar
 

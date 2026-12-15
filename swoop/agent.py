@@ -186,6 +186,8 @@ class Agent:
         self._run_started = time.monotonic()
         self._actions_done = 0
         self._turn_sequences = []
+        if self.provider.spec.vendor == "muse-agent":
+            return self._run_muse_agent(request, log)
         try:
             for turn_no in range(1, self.settings.max_turns + 1):
                 if self.control.stopped:
@@ -245,6 +247,64 @@ class Agent:
                        summary=self.state.summary,
                        run_log=str(log.path))
         return self.state
+
+    def _run_muse_agent(self, request: str, log: RunLog) -> AgentState:
+        """Whole-task delegation to the Muse agent over MCP.
+
+        No capture, no element walk, no injected input from Swoop:
+        the agent controls this machine with its own tools and
+        replies with a summary. Dry-run must NOT delegate -- there
+        is no way to preview what another agent will do -- so it
+        hands over with a plain blocked summary instead."""
+        started = time.monotonic()
+        try:
+            if self.executor.mode == "dry-run":
+                self.state.done = True
+                self.state.blocked = True
+                self.state.summary = (
+                    "Blocked — needs you: the Muse (agent) provider "
+                    "delegates the whole task to your Muse agent, so "
+                    "dry-run cannot preview it and nothing was sent. "
+                    "Switch to Background or Drive to delegate, or "
+                    "pick a planner provider for dry-run.")
+                self._emit("say", text=self.state.summary)
+                return self.state
+            if self.control.stopped:
+                self.state.summary = self.control.reason
+                return self.state
+            self._emit("state", state="working",
+                       summary="delegating to the Muse agent…")
+            reply = self.provider.delegate(request,
+                                           mode=self.executor.mode)
+            summary = " ".join(reply.split())[:1000] or \
+                "Muse agent finished without a summary."
+            self.state.done = True
+            self.state.summary = summary
+            self._emit("say", text=f"Muse agent: {summary[:400]}")
+            self._emit("command",
+                       command=f'done "{summary[:120]}"',
+                       mode=self.executor.mode, point=None)
+            return self.state
+        except ProviderError as exc:
+            self.state.summary = f"stopped: {exc}"
+            self._emit("state", state="error",
+                       summary=self.state.summary)
+            return self.state
+        finally:
+            log.write({"type": "turn", "turn": 1,
+                       "observation_ms": 0.0, "elements_ms": 0.0,
+                       "elements": 0, "image_kb": 0.0,
+                       "stream_ms": round(
+                           (time.monotonic() - started) * 1000, 1),
+                       "turn_total_ms": round(
+                           (time.monotonic() - started) * 1000, 1),
+                       **getattr(self.provider, "last_timing", {})})
+            self.executor.release_all()
+            log.finish(self.state.summary or "finished")
+            self._emit("state",
+                       state="done" if self.state.done else "idle",
+                       summary=self.state.summary,
+                       run_log=str(log.path))
 
     def _turn(self, turn_no: int, log: RunLog) -> bool:
         turn_started = time.monotonic()
@@ -543,15 +603,17 @@ def build_agent(settings: Settings, mode: str, confirm: ConfirmFn,
 
     env = probe_env()
     choice = choose_backends(env, capture_pref=settings.capture_backend)
+    from .provider_catalog import apply_base_urls
+    apply_base_urls(settings.provider_base_urls)
     spec = ProviderSpec.parse(provider_text or settings.provider)
     provider = Provider(spec)
     decider_spec_text = decider_text or settings.decider
     if decider_spec_text:
         decider_provider = Provider(
             ProviderSpec.parse(decider_spec_text))
-    elif spec.vendor == "claude-session":
-        # No extra CLI call per decision check: local heuristics.
-        # An explicit decider in settings/CLI still wins.
+    elif spec.vendor in ("claude-session", "muse-agent"):
+        # No extra CLI/agent call per decision check: local
+        # heuristics. An explicit decider still wins.
         decider_provider = None
     else:
         decider_provider = provider

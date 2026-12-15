@@ -12,7 +12,8 @@ import urllib.request
 from dataclasses import dataclass
 
 from .config import get_key
-from .providers import DEFAULT_BASE, claude_session_status
+from .providers import (DEFAULT_BASE, ProviderError,
+                        claude_session_status, muse_agent_status)
 
 
 @dataclass(frozen=True)
@@ -21,17 +22,18 @@ class ProviderInfo:
     label: str
     description: str
     models: tuple          # preset examples, first is the default
-    kind: str              # session | api-key | local | offline
+    kind: str              # session | api-key | local | offline | agent
     base_url_field: bool = False
 
     @property
     def key_required(self) -> bool:
-        return self.kind == "api-key"
+        return self.kind in ("api-key", "agent")
 
     @property
     def key_field_visible(self) -> bool:
         # Local servers may optionally take a key; session/demo never.
-        return self.kind in ("api-key", "local")
+        # The agent kind takes a bearer token in the same field.
+        return self.kind in ("api-key", "local", "agent")
 
 
 CATALOG = (
@@ -60,6 +62,10 @@ CATALOG = (
     ProviderInfo("openai-compatible", "OpenAI-compatible",
                  "Any compatible endpoint (base URL + optional key)",
                  ("my-model",), "local", base_url_field=True),
+    ProviderInfo("muse-agent", "Muse (agent)",
+                 "Delegate the whole task to your Muse agent over "
+                 "MCP — it controls this machine with its own tools",
+                 ("default",), "agent", base_url_field=True),
     ProviderInfo("demo", "Demo", "Offline scripted model, no key",
                  ("scripted",), "offline"),
 )
@@ -143,7 +149,7 @@ def map_http_result(vendor: str, status: int | None,
 
 def check_provider(vendor: str, model: str = "", key: str = "",
                    base_url: str = "", opener=None,
-                   session_status=None) -> LinkResult:
+                   session_status=None, agent_status=None) -> LinkResult:
     """Real lightweight link check. Never echoes key material."""
     info = info_for(vendor)
     if vendor == "demo":
@@ -157,6 +163,24 @@ def check_provider(vendor: str, model: str = "", key: str = "",
                                      "a terminal and log in once")
         return LinkResult(False, status.detail)
     key = key or get_key(vendor)
+    if vendor == "muse-agent":
+        if not key:
+            return LinkResult(
+                False, "no bearer token yet — paste one above "
+                       "(stored in the keyring, never a file), or set "
+                       "SWOOP_MUSE_AGENT_TOKEN")
+        base = base_url or default_base_url(vendor)
+        if not base:
+            return LinkResult(False, "no MCP endpoint set")
+        try:
+            detail = (agent_status or muse_agent_status)(base, key)
+        except ProviderError as exc:
+            return LinkResult(False, str(exc))
+        except Exception as exc:
+            return LinkResult(
+                False, f"unreachable — {type(exc).__name__}; check "
+                       "the MCP endpoint")
+        return LinkResult(True, f"linked ✓ — {detail}")
     if info.key_required and not key:
         return LinkResult(False, "no API key yet — paste one above "
                                  "(stored in the keyring, never a file)")

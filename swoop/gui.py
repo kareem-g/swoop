@@ -468,14 +468,16 @@ def _main_gtk4() -> int:
             provider_scroller.set_min_content_height(170)
             providers_page.append(provider_scroller)
 
-            providers_page.append(Gtk.Label(label="Model preset",
-                                            xalign=0))
+            self.model_preset_label = Gtk.Label(label="Model preset",
+                                                xalign=0)
+            providers_page.append(self.model_preset_label)
             self.model_preset = Gtk.DropDown.new_from_strings(
                 list(info_for(self._selected_vendor).models))
             self.model_preset.connect(
                 "notify::selected", self._model_preset_changed)
             providers_page.append(self.model_preset)
-            providers_page.append(Gtk.Label(label="Model", xalign=0))
+            self.model_label = Gtk.Label(label="Model", xalign=0)
+            providers_page.append(self.model_label)
             self.model_entry = Gtk.Entry(text=_model)
             providers_page.append(self.model_entry)
 
@@ -681,11 +683,31 @@ def _main_gtk4() -> int:
                 model = info.models[0]
                 self.model_entry.set_text(model)
             self.model_preset.set_selected(info.models.index(model))
+            # Field names follow the provider kind: for Muse
+            # (agent) the "model" is a thread alias/id, the "key"
+            # is the MCP bearer token, the base URL is the endpoint.
+            if info.kind == "agent":
+                self.model_preset_label.set_text("Thread preset")
+                self.model_label.set_text(
+                    "Thread (alias or id; default = main chat)")
+                self.key_label.set_text(
+                    "Bearer token (keyring only, never a file)")
+                self.base_label.set_text("MCP endpoint")
+            else:
+                self.model_preset_label.set_text("Model preset")
+                self.model_label.set_text("Model")
+                self.key_label.set_text(
+                    "API key (keyring only, never a file)")
+                self.base_label.set_text("Base URL")
             show_key = info.key_field_visible
             self.key_label.set_visible(show_key)
             self.key_entry.set_visible(show_key)
             self.save_key_button.set_visible(show_key)
             self.key_note.set_text(
+                "Whole-task delegation: the Muse agent controls "
+                "this machine with its own tools. Dry-run cannot "
+                "preview it and sends nothing."
+                if info.kind == "agent" else
                 "" if show_key else
                 "No API key for this provider: " + (
                     "it uses your Claude Code login \u2014 run `claude` "
