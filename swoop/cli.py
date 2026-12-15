@@ -125,7 +125,7 @@ def cmd_run(args) -> int:
         from .decider import Decider
         from .providers import Provider, ProviderSpec
         from .voice import record_seconds, transcribe
-        choice = choose_backends(probe_env())
+        choice = choose_backends(probe_env(), capture_pref=Settings.load().capture_backend)
         seconds = args.voice_seconds
         print(f"Listening for {seconds:.0f}s — speak now ...", flush=True)
         wav = record_seconds(choice.audio, seconds)
@@ -184,7 +184,7 @@ def cmd_bench(args) -> int:
     from .providers import Provider, ProviderSpec, Turn
     from .screen import Screen, synthetic_frame
 
-    choice = choose_backends(probe_env())
+    choice = choose_backends(probe_env(), capture_pref=Settings.load().capture_backend)
     print(f"capture backend: {choice.capture} ({choice.capture_why})")
     if choice.capture != "none":
         screen = Screen(choice.capture)
@@ -229,11 +229,16 @@ def cmd_capture(args) -> int:
     """Save one frame (doctor/debug helper); prints stats only by default."""
     from .backends import choose_backends, probe_env
     from .screen import Screen
-    choice = choose_backends(probe_env())
+    choice = choose_backends(probe_env(), capture_pref=Settings.load().capture_backend)
     if choice.capture == "none":
         print("no capture backend; run `swoop doctor`", file=sys.stderr, flush=True)
         return 1
-    frame = Screen(choice.capture).capture()
+    from .screen import CaptureError
+    try:
+        frame = Screen(choice.capture).capture()
+    except CaptureError as exc:
+        print(f"swoop: {exc}", file=sys.stderr, flush=True)
+        return 1
     print(f"captured {frame.width}x{frame.height} "
           f"{frame.size_kb:.1f} KB via {frame.backend}"
           + (" (masked)" if frame.masked else ""))

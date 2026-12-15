@@ -41,7 +41,7 @@ with dry-run as the default everywhere.
 ## Try it in 60 seconds
 
 ```sh
-tar xzf swoop-0.2.1.tar.gz && cd swoop-0.2.1
+tar xzf swoop-0.2.2.tar.gz && cd swoop-0.2.2
 ./install.sh          # user-local, no elevated rights, Python 3.11+
 swoop doctor          # what works here + fix commands for the rest
 swoop demo            # scripted offline dry-run — no key, no network
@@ -226,8 +226,8 @@ confirmed in the GUI.
 
 | Environment | Capture | Input | Overlay / tray | Notes |
 | --- | --- | --- | --- | --- |
-| GNOME Wayland | portal | Mutter RemoteDesktop (portal fallback) | window / AppIndicator if present | no consent prompt on Mutter path |
-| KDE Plasma Wayland | portal | portal RemoteDesktop | layer-shell if present / tray | consent prompt once |
+| GNOME Wayland | Mutter ScreenCast + PipeWire | Mutter RemoteDesktop (portal fallback) | window / AppIndicator if present | capture permission permanent — no prompt ever |
+| KDE Plasma Wayland | portal ScreenCast | portal RemoteDesktop | layer-shell if present / tray | approve once; persistent restore token after that |
 | Sway / Hyprland (wlroots) | grim | ydotool (uinput) | layer-shell | needs ydotoold + input group |
 | X11 (any desktop) | mss / scrot / import | xdotool | always-on-top window | global Ctrl+Space grab |
 | Headless | — | — | — | CLI, brain, MCP, demo, doctor all work |
@@ -236,7 +236,7 @@ Audio: PipeWire, then PulseAudio, then ALSA. GUI: GTK4 + libadwaita
 preferred, GTK3 fallback, zero GUI deps for CLI/brain/MCP.
 
 Verified on real hardware 2026-12-15: Ubuntu 24.04, GNOME Wayland,
-dual display — install, `doctor`, `demo`, portal frame capture, the
+dual display — install, `doctor`, `demo`, frame capture, the
 GUI + companion windows, and a live Drive task end to end (planner
 opened Text Editor, created a new document, typed a grocery list;
 done verified against a fresh frame). Multi-monitor desktops can
@@ -245,9 +245,15 @@ Other rows are covered by backend-selection tests.
 
 ## FAQ
 
-**It asks for screen-share permission.** That is your compositor's
-portal consent, shown once per session on Wayland. Approve it and
-Swoop remembers nothing itself — the system does.
+**It asks for screen-share permission.** On GNOME it should not:
+capture uses Mutter ScreenCast directly, so permission is permanent
+with no prompt at all. On other Wayland desktops, capture uses the
+portal ScreenCast interface with a persistent restore token — approve
+once ever, and Swoop saves the token (0600, in its state directory)
+so restarts and settings saves never ask again. `swoop doctor`
+reports the state: look for `capture permission: permanent` or
+`persistent`. The capture backend can also be pinned in
+GUI Settings ("Screen capture"); `auto` is the permanent path.
 
 **Drive does nothing.** Drive is off until you enable *Allow Drive* in
 settings, and on Wayland it needs the portal consent above (or ydotool

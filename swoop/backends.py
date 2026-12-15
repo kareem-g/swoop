@@ -32,7 +32,8 @@ class Environment:
 
 TOOL_NAMES = ("grim", "gnome-screenshot", "scrot", "import", "xdotool",
               "ydotool", "ffmpeg", "arecord", "parecord", "pw-record",
-              "secret-tool", "gdbus", "wmctrl", "wlr-randr", "kscreen-doctor")
+              "secret-tool", "gdbus", "wmctrl", "wlr-randr", "kscreen-doctor",
+              "gst-launch-1.0")
 
 
 def probe_env(environ: dict | None = None, which=shutil.which) -> Environment:
@@ -90,7 +91,7 @@ def portal_available(env: Environment, which=shutil.which) -> bool:
 
 @dataclass
 class BackendChoice:
-    capture: str = "none"     # portal|grim|gnome-screenshot|mss|scrot|import|none
+    capture: str = "none"     # mutter|portal|grim|gnome-screenshot|mss|scrot|import|none
     capture_why: str = ""
     input: str = "none"       # mutter|portal|ydotool|xdotool|none
     input_why: str = ""
@@ -122,8 +123,38 @@ def mutter_available(env: Environment, which=shutil.which) -> bool:
         return False
 
 
+def mutter_capture_available(env: Environment,
+                             which=shutil.which) -> bool:
+    """Mutter ScreenCast + PipeWire frame grab (GNOME, no prompt).
+
+    Direct org.gnome.Mutter.ScreenCast RecordMonitor streams read via
+    gst-launch pipewiresrc: the compositor's own interface, so there
+    is no portal consent prompt at all -- permission is permanent by
+    construction, not by a token that can expire.
+    """
+    if not env.is_wayland or not which("gdbus") \
+            or not which("gst-launch-1.0"):
+        return False
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["gdbus", "introspect", "--session",
+             "--dest", "org.gnome.Mutter.ScreenCast",
+             "--object-path", "/org/gnome/Mutter/ScreenCast"],
+            capture_output=True, text=True, timeout=4)
+        return out.returncode == 0 and "CreateSession" in out.stdout
+    except Exception:
+        return False
+
+
+CAPTURE_BACKENDS = ("auto", "mutter", "portal", "grim",
+                    "gnome-screenshot", "mss", "scrot", "import")
+
+
 def choose_backends(env: Environment, portal: bool | None = None,
                     mutter: bool | None = None,
+                    mutter_capture: bool | None = None,
+                    capture_pref: str = "auto",
                     has_mss: bool | None = None,
                     has_layer_shell: bool = False,
                     has_appindicator: bool = False) -> BackendChoice:
@@ -132,6 +163,8 @@ def choose_backends(env: Environment, portal: bool | None = None,
         portal = portal_available(env)
     if mutter is None:
         mutter = mutter_available(env)
+    if mutter_capture is None:
+        mutter_capture = mutter_capture_available(env)
     if has_mss is None:
         try:
             import mss  # noqa: F401
@@ -140,13 +173,38 @@ def choose_backends(env: Environment, portal: bool | None = None,
             has_mss = False
     choice = BackendChoice()
 
-    # --- capture, priority: portal (Wayland) > grim (wlroots) >
-    #     gnome-screenshot > mss/scrot/import (X11)
+    # --- capture, priority: Mutter ScreenCast (GNOME, permanent --
+    #     no consent prompt ever) > portal ScreenCast (persistent
+    #     restore token, approve once) > grim (wlroots) >
+    #     gnome-screenshot > mss/scrot/import (X11).
+    #     The Screenshot portal is deliberately NOT used: it has no
+    #     persistent grant, so it can prompt on every capture.
+    pref = (capture_pref or "auto").lower()
+    if pref not in CAPTURE_BACKENDS:
+        pref = "auto"
+    available = {
+        "mutter": bool(env.is_wayland and mutter_capture),
+        "portal": bool(env.is_wayland and portal),
+        "grim": bool(env.tools.get("grim")),
+        "gnome-screenshot": bool(env.tools.get("gnome-screenshot")),
+        "mss": bool(env.is_x11 and has_mss),
+        "scrot": bool(env.is_x11 and env.tools.get("scrot")),
+        "import": bool(env.is_x11 and env.tools.get("import")),
+    }
     if not env.has_display:
         choice.capture, choice.capture_why = "none", "no display (headless)"
+    elif pref != "auto" and available.get(pref):
+        choice.capture = pref
+        choice.capture_why = f"chosen in settings ({pref})"
+    elif env.is_wayland and mutter_capture:
+        choice.capture = "mutter"
+        choice.capture_why = ("Mutter ScreenCast + PipeWire "
+                              "(GNOME native, no consent prompt)")
     elif env.is_wayland and portal:
         choice.capture = "portal"
-        choice.capture_why = f"{env.compositor} Wayland with desktop portal"
+        choice.capture_why = (f"{env.compositor} Wayland, portal "
+                              "ScreenCast with persistent restore token "
+                              "(approve once)")
     elif env.is_wayland and env.tools.get("grim"):
         choice.capture = "grim"
         choice.capture_why = "wlroots compositor, grim present"

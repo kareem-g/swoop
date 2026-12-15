@@ -474,7 +474,7 @@ def build_agent(settings: Settings, mode: str, confirm: ConfirmFn,
     from .backends import choose_backends, probe_env
 
     env = probe_env()
-    choice = choose_backends(env)
+    choice = choose_backends(env, capture_pref=settings.capture_backend)
     spec = ProviderSpec.parse(provider_text or settings.provider)
     provider = Provider(spec)
     decider_spec_text = decider_text or settings.decider

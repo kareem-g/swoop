@@ -46,9 +46,10 @@ def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
         "GtkLayerShell", "0.1")
     indicator = _gi_version("AyatanaAppIndicator3", "0.1")
     atspi_ok = _gi_version("Atspi", "2.0")
-    choice = choose_backends(env, portal=portal, has_layer_shell=layer,
-                             has_appindicator=indicator)
     settings = Settings.load()
+    choice = choose_backends(env, portal=portal, has_layer_shell=layer,
+                             has_appindicator=indicator,
+                             capture_pref=settings.capture_backend)
     checks: list[Check] = []
 
     def add(name, ok, detail, capability=""):
@@ -67,6 +68,9 @@ def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
     add("capture", choice.capture != "none",
         f"backend: {choice.capture} ({choice.capture_why})",
         "portal" if env.is_wayland else "scrot")
+    from .screen import capture_permission_status
+    perm_ok, perm_text = capture_permission_status(choice.capture)
+    checks.append(Check("capture permission", perm_ok, perm_text))
     if env.is_wayland and not portal:
         checks.append(Check(
             "portal", False,

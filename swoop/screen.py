@@ -1,6 +1,8 @@
 """Screen capture: continuous, change-gated, downscaled, timestamped.
 
-Backends (chosen in backends.py): desktop portal, grim, gnome-screenshot,
+Backends (chosen in backends.py): Mutter ScreenCast (GNOME, permanent
+-- no consent prompt), portal ScreenCast (persistent restore token,
+approve once), grim, gnome-screenshot,
 mss, scrot, ImageMagick import. Multi-display aware where the tool allows
 (grim/mss enumerate outputs; others capture the whole desktop and the
 frame records that). Excluded apps: when the active app title matches an
@@ -96,6 +98,409 @@ class CaptureError(RuntimeError):
     pass
 
 
+class PortalCaptureError(CaptureError):
+    """Portal failure with the response code kept for error mapping.
+
+    code: 0 ok, 1 user cancelled/declined, 2 ended, None = timeout
+    or transport failure before any response.
+    """
+
+    def __init__(self, message: str, code=None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# ------------------------------------------------- portal restore token
+# The token is a portal capability: state dir, 0600, never logged.
+# It deliberately does NOT live in config.json, so saving settings
+# can never wipe a granted permission. A legacy copy in the data dir
+# (written by older builds' portal input) is migrated on first read.
+
+def portal_token_path():
+    from .config import state_dir
+    return state_dir() / "portal-restore-token"
+
+
+def _legacy_token_path():
+    from .config import data_dir
+    return data_dir() / "portal-restore-token"
+
+
+def load_portal_token() -> str:
+    try:
+        token = portal_token_path().read_text().strip()
+        if token:
+            return token
+    except Exception:
+        pass
+    try:
+        token = _legacy_token_path().read_text().strip()
+    except Exception:
+        return ""
+    if token:
+        save_portal_token(token)  # migrate to the state dir
+    return token
+
+
+def save_portal_token(token: str) -> None:
+    if not token:
+        return
+    try:
+        path = portal_token_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(token)
+        path.chmod(0o600)
+    except Exception:
+        pass
+
+
+def clear_portal_token() -> None:
+    for path in (portal_token_path(), _legacy_token_path()):
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+
+def capture_permission_status(backend: str) -> tuple[bool, str]:
+    """(permanent?, plain-words status) for doctor/GUI."""
+    if backend == "mutter":
+        return True, ("permanent \u2713 "
+                      "(Mutter ScreenCast, no prompt)")
+    if backend == "portal":
+        if load_portal_token():
+            return True, ("persistent \u2713 "
+                          "(restore token saved)")
+        return False, ("will prompt once, then "
+                       "the restore token makes it permanent")
+    if backend == "none":
+        return False, "no capture backend"
+    return True, f"permanent \u2713 ({backend})"
+
+
+def _gst_grab_node(node_id: int) -> bytes:
+    """One PNG frame from a PipeWire node via gst-launch pipewiresrc."""
+    # A stray DISPLAY (SSH sessions often export :0 without X auth)
+    # makes gst-launch fail with X authorization noise; PipeWire
+    # needs only XDG_RUNTIME_DIR. Drop DISPLAY for the grab.
+    env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
+    last = ""
+    for attempt in range(3):
+        with tempfile.TemporaryDirectory(prefix="swoop-") as tmp:
+            path = Path(tmp) / "frame.png"
+            proc = subprocess.run(
+                ["gst-launch-1.0", "-q", "pipewiresrc",
+                 f"path={int(node_id)}", "num-buffers=1", "!",
+                 "videoconvert", "!", "pngenc", "!", "filesink",
+                 f"location={path}"],
+                capture_output=True, text=True, timeout=20, env=env)
+            if proc.returncode == 0 and path.exists() \
+                    and path.stat().st_size > 0:
+                return path.read_bytes()
+            last = (proc.stderr or proc.stdout)[:200]
+        # Node may not be registered with PipeWire in the first
+        # instants after the session starts; brief retry wins.
+        time.sleep(0.3)
+    raise CaptureError(f"PipeWire frame grab failed: {last}")
+
+
+def _composite(parts: list) -> bytes:
+    """parts: [(x, y, w, h, png)] in logical desktop coords -> PNG.
+
+    Each monitor frame is resized to its logical size (HiDPI-safe)
+    and pasted at its logical position, so screenshot pixels map
+    1:1 to the executor's screen points.
+    """
+    if len(parts) == 1 and parts[0][0] == 0 and parts[0][1] == 0:
+        return parts[0][4]
+    try:
+        from PIL import Image
+    except Exception as exc:
+        raise CaptureError(
+            "multi-monitor capture needs Pillow to composite") from exc
+    min_x = min(p[0] for p in parts)
+    min_y = min(p[1] for p in parts)
+    width = max(p[0] + p[2] for p in parts) - min_x
+    height = max(p[1] + p[3] for p in parts) - min_y
+    canvas = Image.new("RGB", (width, height), (10, 10, 15))
+    for x, y, w, h, png in parts:
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        if img.size != (w, h):
+            img = img.resize((w, h), Image.BILINEAR)
+        canvas.paste(img, (x - min_x, y - min_y))
+    out = io.BytesIO()
+    canvas.save(out, format="PNG", compress_level=1)
+    return out.getvalue()
+
+
+class _MutterCapture:
+    """GNOME Mutter ScreenCast session, kept for the process lifetime.
+
+    RecordMonitor per logical monitor + PipeWire node frame grabs.
+    This is the compositor's own interface (same family as the
+    Mutter RemoteDesktop input backend): no portal, no consent
+    prompt, nothing to re-approve -- permanent by construction.
+    """
+
+    def __init__(self) -> None:
+        self._streams: list = []  # [(node, x, y, w, h)]
+        self._session = ""
+        self._bus = None  # MUST stay referenced: dropping the bus
+        # connection closes the session and its PipeWire nodes vanish
+
+    def reset(self) -> None:
+        self._streams = []
+        self._session = ""
+        self._bus = None
+
+    def _ensure(self) -> None:
+        if self._streams:
+            return
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+        except Exception as exc:
+            raise CaptureError(
+                "mutter capture needs PyGObject (gi); "
+                "run `swoop doctor`") from exc
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._bus = bus
+
+        def call(dest, path, iface, method, variant=None):
+            return bus.call_sync(dest, path, iface, method, variant,
+                                 None, Gio.DBusCallFlags.NONE,
+                                 10000, None)
+
+        state = call("org.gnome.Mutter.DisplayConfig",
+                     "/org/gnome/Mutter/DisplayConfig",
+                     "org.gnome.Mutter.DisplayConfig",
+                     "GetCurrentState").unpack()
+        _serial, monitors, logical, _props = state
+        mode_size = {}
+        for mon in monitors:
+            connector = mon[0][0]
+            for mode in mon[1]:
+                if mode[6].get("is-current"):
+                    mode_size[connector] = (mode[1], mode[2])
+        nodes: dict = {}
+
+        def on_node(_c, _s, path, _i, _sig, params):
+            nodes[path] = params.unpack()[0]
+
+        sub = bus.signal_subscribe(
+            "org.gnome.Mutter.ScreenCast",
+            "org.gnome.Mutter.ScreenCast.Stream",
+            "PipeWireStreamAdded", None, None,
+            Gio.DBusSignalFlags.NONE, on_node)
+        try:
+            session = call("org.gnome.Mutter.ScreenCast",
+                           "/org/gnome/Mutter/ScreenCast",
+                           "org.gnome.Mutter.ScreenCast",
+                           "CreateSession",
+                           GLib.Variant("(a{sv})", ({},))).unpack()[0]
+            pending = []
+            for entry in logical:
+                x, y, scale = entry[0], entry[1], entry[2] or 1.0
+                for mon in entry[5]:
+                    connector = mon[0]
+                    stream = call(
+                        "org.gnome.Mutter.ScreenCast", session,
+                        "org.gnome.Mutter.ScreenCast.Session",
+                        "RecordMonitor",
+                        GLib.Variant("(sa{sv})", (connector, {
+                            "cursor-mode": GLib.Variant("u", 2)}))
+                    ).unpack()[0]
+                    w, h = mode_size.get(connector, (1920, 1080))
+                    pending.append((stream, int(x), int(y),
+                                    int(w / scale), int(h / scale)))
+            call("org.gnome.Mutter.ScreenCast", session,
+                 "org.gnome.Mutter.ScreenCast.Session", "Start")
+            ctx = GLib.MainContext.default()
+            deadline = time.monotonic() + 5
+            while len(nodes) < len(pending) \
+                    and time.monotonic() < deadline:
+                while ctx.pending():
+                    ctx.iteration(False)
+                time.sleep(0.02)
+        finally:
+            bus.signal_unsubscribe(sub)
+        streams = [(int(nodes[stream]), x, y, w, h)
+                   for stream, x, y, w, h in pending
+                   if stream in nodes]
+        if not streams:
+            raise CaptureError(
+                "Mutter ScreenCast gave no PipeWire streams")
+        self._session = session
+        self._streams = streams
+
+    def grab(self) -> bytes:
+        try:
+            self._ensure()
+            return _composite([(x, y, w, h, _gst_grab_node(node))
+                               for node, x, y, w, h in self._streams])
+        except CaptureError:
+            raise
+        except Exception as exc:
+            raise CaptureError(f"mutter capture failed: {exc}") from exc
+
+
+class _PortalCapture:
+    """Portal ScreenCast capture with a persistent restore token.
+
+    NOT the Screenshot portal (no persistent grant -- it can prompt
+    every time). ScreenCast + persist_mode=2 + restore_token means:
+    approve once ever; the token is saved 0600 in the state dir,
+    reused across sessions/restarts/settings saves, and updated
+    whenever the portal rotates it.
+    """
+
+    def __init__(self) -> None:
+        self._streams: list = []  # [(node, x, y, w, h)]
+        self._session = ""
+        self._bus = None  # keep referenced or the session dies
+
+    def reset(self) -> None:
+        self._streams = []
+        self._session = ""
+        self._bus = None
+
+    def _ensure(self) -> None:
+        if self._streams:
+            return
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+        except Exception as exc:
+            raise CaptureError(
+                "portal capture needs PyGObject (gi); "
+                "run `swoop doctor`") from exc
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._bus = bus
+        counter = [0]
+
+        def request(interface, method, make_variant, timeout_s=60):
+            counter[0] += 1
+            token = (f"swoop{int(time.time() * 1000) % 10_000_000}"
+                     f"x{counter[0]}")
+            sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+            handle = (f"/org/freedesktop/portal/desktop/request/"
+                      f"{sender}/{token}")
+            result: dict = {}
+            loop = GLib.MainLoop()
+
+            def on_response(_c, _s, _p, _i, _sig, params):
+                code, results = params.unpack()
+                result["code"], result["results"] = code, results
+                loop.quit()
+
+            sub = bus.signal_subscribe(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.Request", "Response", handle,
+                None, Gio.DBusSignalFlags.NONE, on_response)
+            try:
+                bus.call_sync(
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    interface, method, make_variant(token), None,
+                    Gio.DBusCallFlags.NONE, 15000, None)
+                GLib.timeout_add(timeout_s * 1000, loop.quit)
+                loop.run()
+            finally:
+                bus.signal_unsubscribe(sub)
+            if "code" not in result:
+                raise PortalCaptureError(
+                    "screen-share request timed out", code=None)
+            if result["code"] != 0:
+                raise PortalCaptureError(
+                    "screen-share was declined", code=result["code"])
+            return result.get("results", {})
+
+        sc = "org.freedesktop.portal.ScreenCast"
+        created = request(sc, "CreateSession", lambda token:
+                          GLib.Variant("(a{sv})", ({
+                              "handle_token": GLib.Variant("s", token),
+                              "session_handle_token": GLib.Variant(
+                                  "s", token + "s")},)))
+        session = created.get("session_handle", "")
+        if not session:
+            raise PortalCaptureError("portal did not return a session")
+        restore = load_portal_token()
+
+        def select_sources(token):
+            opts = {"handle_token": GLib.Variant("s", token),
+                    "types": GLib.Variant("u", 1),       # monitor
+                    "multiple": GLib.Variant("b", True),
+                    "cursor_mode": GLib.Variant("u", 2),  # embedded
+                    "persist_mode": GLib.Variant("u", 2)}  # persistent
+            if restore:
+                opts["restore_token"] = GLib.Variant("s", restore)
+            return GLib.Variant("(oa{sv})", (session, opts))
+
+        request(sc, "SelectSources", select_sources)
+        started = request(sc, "Start", lambda token: GLib.Variant(
+            "(osa{sv})", (session, "", {
+                "handle_token": GLib.Variant("s", token)})))
+        # Save the (possibly rotated) token before anything can fail.
+        save_portal_token(started.get("restore_token", ""))
+        streams = []
+        for entry in started.get("streams", []) or []:
+            try:
+                node, props = entry
+                pos = props.get("position", (0, 0))
+                size = props.get("size", (0, 0))
+                streams.append((int(node), int(pos[0]), int(pos[1]),
+                                int(size[0]), int(size[1])))
+            except Exception:
+                continue
+        if not streams:
+            raise PortalCaptureError(
+                "portal ScreenCast returned no streams")
+        self._session = session
+        self._streams = streams
+
+    def grab(self) -> bytes:
+        had_token = bool(load_portal_token())
+        last: Exception | None = None
+        for attempt in range(2):  # one automatic retry, same token
+            try:
+                self._ensure()
+                return _composite(
+                    [(x, y, w, h, _gst_grab_node(node))
+                     for node, x, y, w, h in self._streams])
+            except PortalCaptureError as exc:
+                last = exc
+                self.reset()
+                if exc.code == 1 and had_token:
+                    # Explicit decline with a saved token: the grant
+                    # is gone. Clear it so the next attempt prompts
+                    # once and re-saves a fresh permanent token.
+                    clear_portal_token()
+                    raise CaptureError(
+                        "screen-share permission was declined and the "
+                        "saved grant is no longer valid — approve the "
+                        "prompt once on the next try and it becomes "
+                        "permanent again") from exc
+                if attempt == 0:
+                    continue
+                if exc.code == 1:
+                    raise CaptureError(
+                        "screen-share was declined — approve the "
+                        "prompt once and Swoop saves a permanent "
+                        "grant, so it never asks again") from exc
+                raise CaptureError(
+                    "screen-share request timed out after a retry — "
+                    "if a prompt is on screen, approve it once; the "
+                    "grant is then permanent") from exc
+            except CaptureError:
+                self.reset()
+                if attempt == 1:
+                    raise
+        raise CaptureError(str(last) if last else "portal capture failed")
+
+
+
 class Screen:
     def __init__(self, backend: str, exclude_apps: list[str] | None = None,
                  max_width: int = 1600,
@@ -113,6 +518,8 @@ class Screen:
             except Exception:
                 crop_rect = None
         self.crop_rect = crop_rect
+        self._mutter = _MutterCapture()
+        self._portal = _PortalCapture()
         self._last_hash = ""
         self._last_frame: Frame | None = None
 
@@ -249,7 +656,8 @@ class Screen:
 
     # ------------------------------------------------------------ backends
     def _grab(self) -> bytes:
-        fn = {"portal": self._grab_portal, "grim": self._grab_grim,
+        fn = {"mutter": self._grab_mutter,
+              "portal": self._grab_portal, "grim": self._grab_grim,
               "gnome-screenshot": self._grab_gnome, "mss": self._grab_mss,
               "scrot": self._grab_scrot, "import": self._grab_import,
               }.get(self.backend)
@@ -286,63 +694,17 @@ class Screen:
             shot = sct.grab(sct.monitors[0])
             return mss.tools.to_png(shot.rgb, shot.size)
 
+    def _grab_mutter(self) -> bytes:
+        try:
+            return self._mutter.grab()
+        except CaptureError:
+            # Stale session (monitor unplugged, compositor restart):
+            # rebuild once before surfacing the error.
+            self._mutter.reset()
+            return self._mutter.grab()
+
     def _grab_portal(self) -> bytes:
-        """xdg-desktop-portal Screenshot via Gio (GNOME/KDE Wayland).
-
-        The first call may show a consent prompt from the compositor;
-        that is the system asking, once, and doctor says so.
-        """
-        try:
-            import gi
-            gi.require_version("Gio", "2.0")
-            from gi.repository import Gio, GLib
-        except Exception as exc:
-            raise CaptureError(
-                "portal capture needs PyGObject (gi); run `swoop doctor`"
-            ) from exc
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        token = f"swoop{int(time.time() * 1000) % 10_000_000}"
-        sender = bus.get_unique_name().lstrip(":").replace(".", "_")
-        handle_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
-        result: dict = {}
-        loop = GLib.MainLoop()
-
-        def on_response(_conn, _sender, _path, _iface, _signal, params):
-            code, results = params.unpack()
-            result["code"] = code
-            result["uri"] = results.get("uri", "")
-            loop.quit()
-
-        sub = bus.signal_subscribe(
-            "org.freedesktop.portal.Desktop",
-            "org.freedesktop.portal.Request", "Response",
-            handle_path, None, Gio.DBusSignalFlags.NONE, on_response)
-        try:
-            bus.call_sync(
-                "org.freedesktop.portal.Desktop",
-                "/org/freedesktop/portal/desktop",
-                "org.freedesktop.portal.Screenshot", "Screenshot",
-                GLib.Variant("(sa{sv})", ("", {
-                    "handle_token": GLib.Variant("s", token),
-                    "interactive": GLib.Variant("b", False),
-                })), None, Gio.DBusCallFlags.NONE, 15000, None)
-            GLib.timeout_add(20000, loop.quit)
-            loop.run()
-        finally:
-            bus.signal_unsubscribe(sub)
-        if result.get("code") != 0 or not result.get("uri"):
-            raise CaptureError(
-                "portal screenshot was declined or timed out — approve "
-                "the screen-share prompt once, then retry")
-        uri = result["uri"]
-        path = uri[7:] if uri.startswith("file://") else uri
-        from urllib.parse import unquote
-        data = Path(unquote(path)).read_bytes()
-        try:
-            os.unlink(unquote(path))
-        except OSError:
-            pass
-        return data
+        return self._portal.grab()
 
 
 def active_app_title() -> str:

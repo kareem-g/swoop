@@ -615,27 +615,15 @@ class PortalInput:
         self._streams: list = []
         self._error = ""
 
-    # restore token: a portal capability, stored 0600 in the data dir
-    def _token_path(self):
-        from .config import data_dir
-        return data_dir() / "portal-restore-token"
-
+    # restore token: shared with capture, 0600 in the state dir
+    # (screen.py owns it; settings saves can never wipe the grant)
     def _load_token(self) -> str:
-        try:
-            return self._token_path().read_text().strip()
-        except Exception:
-            return ""
+        from .screen import load_portal_token
+        return load_portal_token()
 
     def _save_token(self, token: str) -> None:
-        if not token:
-            return
-        try:
-            path = self._token_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(token)
-            path.chmod(0o600)
-        except Exception:
-            pass
+        from .screen import save_portal_token
+        save_portal_token(token)
 
     def _ensure(self) -> None:
         if self._session:

@@ -896,3 +896,143 @@ class BrainClientTimeoutTest(unittest.TestCase):
             self.assertIsNone(fake.timeout)
         finally:
             gui.socket.create_connection = old
+
+
+class PermanentCaptureTest(unittest.TestCase):
+    """Capture permission must be permanent, not per-capture."""
+
+    def _gnome_env(self):
+        return backends.probe_env(
+            {"XDG_SESSION_TYPE": "wayland",
+             "XDG_CURRENT_DESKTOP": "GNOME",
+             "WAYLAND_DISPLAY": "wayland-0"},
+            which=lambda name: f"/usr/bin/{name}")
+
+    def test_gnome_prefers_mutter_capture_no_prompt(self):
+        choice = backends.choose_backends(
+            self._gnome_env(), portal=True, mutter=True,
+            mutter_capture=True)
+        self.assertEqual(choice.capture, "mutter")
+        self.assertIn("no consent prompt", choice.capture_why)
+
+    def test_capture_pref_override_and_fallback(self):
+        env = self._gnome_env()
+        choice = backends.choose_backends(
+            env, portal=True, mutter=True, mutter_capture=True,
+            capture_pref="portal")
+        self.assertEqual(choice.capture, "portal")
+        # Unavailable preference falls back to auto, never to none.
+        choice = backends.choose_backends(
+            env, portal=True, mutter=True, mutter_capture=True,
+            capture_pref="grim")
+        # grim tool present in this env, so the pref is honoured;
+        # with grim absent it must fall back to mutter.
+        env2 = backends.probe_env(
+            {"XDG_SESSION_TYPE": "wayland",
+             "XDG_CURRENT_DESKTOP": "GNOME",
+             "WAYLAND_DISPLAY": "wayland-0"},
+            which=lambda name: None)
+        choice2 = backends.choose_backends(
+            env2, portal=True, mutter=True, mutter_capture=True,
+            capture_pref="grim")
+        self.assertEqual(choice2.capture, "mutter")
+
+    def test_token_persistence_rotation_and_settings_save(self):
+        from swoop import screen
+        from swoop.config import Settings
+        with tempfile.TemporaryDirectory() as tmp:
+            old = {k: os.environ.get(k) for k in
+                   ("XDG_STATE_HOME", "XDG_DATA_HOME",
+                    "XDG_CONFIG_HOME")}
+            os.environ["XDG_STATE_HOME"] = tmp + "/state"
+            os.environ["XDG_DATA_HOME"] = tmp + "/data"
+            os.environ["XDG_CONFIG_HOME"] = tmp + "/config"
+            try:
+                self.assertEqual(screen.load_portal_token(), "")
+                ok, text = screen.capture_permission_status("portal")
+                self.assertFalse(ok)
+                self.assertIn("prompt once", text)
+                screen.save_portal_token("token-one")
+                self.assertEqual(screen.load_portal_token(),
+                                 "token-one")
+                mode = oct(screen.portal_token_path().stat().st_mode)
+                self.assertTrue(mode.endswith("600"), mode)
+                # Rotation: portal hands back a fresh token.
+                screen.save_portal_token("token-two")
+                self.assertEqual(screen.load_portal_token(),
+                                 "token-two")
+                ok, text = screen.capture_permission_status("portal")
+                self.assertTrue(ok)
+                self.assertIn("persistent", text)
+                # Saving settings must never wipe the grant.
+                Settings(capture_backend="portal").save()
+                self.assertEqual(screen.load_portal_token(),
+                                 "token-two")
+                self.assertEqual(Settings.load().capture_backend,
+                                 "portal")
+                # Legacy data-dir token migrates to the state dir.
+                screen.clear_portal_token()
+                legacy = screen._legacy_token_path()
+                legacy.parent.mkdir(parents=True, exist_ok=True)
+                legacy.write_text("legacy-token")
+                self.assertEqual(screen.load_portal_token(),
+                                 "legacy-token")
+                self.assertTrue(
+                    screen.portal_token_path().exists())
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_mutter_permission_status_permanent(self):
+        from swoop import screen
+        ok, text = screen.capture_permission_status("mutter")
+        self.assertTrue(ok)
+        self.assertIn("permanent", text)
+
+    def test_portal_error_mapping_and_retry(self):
+        from swoop import screen
+        # Timeout first, success on the automatic retry.
+        cap = screen._PortalCapture()
+        calls = []
+
+        def flaky_ensure():
+            calls.append(1)
+            if len(calls) == 1:
+                raise screen.PortalCaptureError("timed out",
+                                                code=None)
+            cap._streams = [(1, 0, 0, 10, 10)]
+
+        cap._ensure = flaky_ensure
+        old_grab = screen._gst_grab_node
+        screen._gst_grab_node = lambda node: synthetic_frame(
+            10, 10).png
+        try:
+            self.assertTrue(cap.grab())
+            self.assertEqual(len(calls), 2)
+            # Declined with no saved token: approve-once message.
+            cap2 = screen._PortalCapture()
+            cap2._ensure = lambda: (_ for _ in ()).throw(
+                screen.PortalCaptureError("declined", code=1))
+            with self.assertRaises(screen.CaptureError) as ctx:
+                cap2.grab()
+            self.assertIn("never asks again", str(ctx.exception))
+            # Timeout twice: timeout message, not declined.
+            cap3 = screen._PortalCapture()
+            cap3._ensure = lambda: (_ for _ in ()).throw(
+                screen.PortalCaptureError("timed out", code=None))
+            with self.assertRaises(screen.CaptureError) as ctx:
+                cap3.grab()
+            self.assertIn("timed out", str(ctx.exception))
+        finally:
+            screen._gst_grab_node = old_grab
+
+    def test_composite_multi_monitor(self):
+        from swoop import screen
+        left = synthetic_frame(100, 50).png
+        right = synthetic_frame(80, 60).png
+        png = screen._composite([(0, 0, 100, 50, left),
+                                 (100, 0, 80, 60, right)])
+        self.assertEqual(png_dimensions(png), (180, 60))

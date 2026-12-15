@@ -107,7 +107,7 @@ class SwoopMCP:
     # --------------------------------------------------------------- tools
     def tool_observe(self, args: dict) -> dict:
         env = probe_env()
-        choice = choose_backends(env)
+        choice = choose_backends(env, capture_pref=self.settings.capture_backend)
         if choice.capture == "none":
             frame = synthetic_frame()
             note = "no capture backend; synthetic frame"
@@ -164,7 +164,7 @@ class SwoopMCP:
             return {"ok": False, "refused": risk.reason,
                     "hint": "confirm risky actions in the GUI"}
         env = probe_env()
-        choice = choose_backends(env)
+        choice = choose_backends(env, capture_pref=self.settings.capture_backend)
         executor = Executor(mode=mode, backend=choice.input,
                             target_app=self.settings.target_app)
         result = executor.execute(cmd)
@@ -214,7 +214,7 @@ class SwoopMCP:
                     "protocolVersion": params.get(
                         "protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "swoop", "version": "0.2.1"}}
+                    "serverInfo": {"name": "swoop", "version": "0.2.2"}}
             elif method == "notifications/initialized":
                 return None
             elif method == "tools/list":

@@ -36,6 +36,17 @@ def data_dir() -> Path:
     return Path(base) / "swoop"
 
 
+def state_dir() -> Path:
+    """Persistent state that must survive settings saves/restarts.
+
+    Portal restore tokens live here (0600), NOT in config.json, so
+    saving settings can never wipe a granted capture permission.
+    """
+    base = os.environ.get("XDG_STATE_HOME") or str(
+        Path.home() / ".local/state")
+    return Path(base) / "swoop"
+
+
 def runs_dir() -> Path:
     override = os.environ.get("SWOOP_RUNS_DIR")
     return Path(override) if override else data_dir() / "runs"
@@ -50,6 +61,7 @@ class Settings:
     allow_drive: bool = False             # separate opt-in for real pointer
     autostart_brain: bool = True
     floating_companion: bool = False  # opt-in overlay; thinking lives in-app
+    capture_backend: str = "auto"  # auto|mutter|portal|grim|gnome-screenshot|mss|scrot|import
     accent: str = "#7c5cff"
     target_app: str = ""                  # AT-SPI app name for Background
     exclude_apps: list = field(default_factory=list)

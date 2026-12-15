@@ -248,7 +248,8 @@ def _main_gtk4() -> int:
         layer_ok = True
     except Exception:
         pass
-    choice = choose_backends(env, has_layer_shell=layer_ok)
+    choice = choose_backends(env, has_layer_shell=layer_ok,
+                             capture_pref=settings.capture_backend)
     control = StopControl()
 
     class Companion(Gtk.Window):
@@ -536,6 +537,21 @@ def _main_gtk4() -> int:
                       "stays inside this window)")
             self.floating.set_active(settings.floating_companion)
             settings_page.append(self.floating)
+            settings_page.append(Gtk.Label(
+                label="Screen capture (auto = permanent, no repeated "
+                      "permission prompt)", xalign=0))
+            from .backends import CAPTURE_BACKENDS
+            self.capture_backends = list(CAPTURE_BACKENDS)
+            self.capture_dropdown = Gtk.DropDown.new_from_strings(
+                ["auto (recommended)", "mutter (GNOME, no prompt)",
+                 "portal (approve once, permanent)", "grim",
+                 "gnome-screenshot", "mss", "scrot", "import"])
+            self.capture_dropdown.set_name("swoop-capture-backend")
+            if settings.capture_backend in self.capture_backends:
+                self.capture_dropdown.set_selected(
+                    self.capture_backends.index(
+                        settings.capture_backend))
+            settings_page.append(self.capture_dropdown)
             settings_page.append(Gtk.Label(label="Accent colour (#rrggbb)", xalign=0))
             self.accent = Gtk.Entry(text=settings.accent)
             settings_page.append(self.accent)
@@ -620,6 +636,8 @@ def _main_gtk4() -> int:
             self.settings.allow_drive = self.allow_drive.get_active()
             self.settings.autostart_brain = self.autostart.get_active()
             self.settings.floating_companion = self.floating.get_active()
+            self.settings.capture_backend = self.capture_backends[
+                self.capture_dropdown.get_selected()]
             self.settings.accent = self.accent.get_text().strip() \
                 or self.settings.accent
             self.settings.save()
