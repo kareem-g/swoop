@@ -242,10 +242,12 @@ class BackendSelectionTest(unittest.TestCase):
              "WAYLAND_DISPLAY": "wayland-0"},
             {"pw-record", "gdbus", "gnome-screenshot"})
         self.assertEqual(env.compositor, "gnome")
-        choice = backends.choose_backends(env, portal=True)
+        choice = backends.choose_backends(env, portal=True, mutter=False)
         self.assertEqual((choice.capture, choice.input, choice.audio,
                           choice.shortcut),
                          ("portal", "portal", "pipewire", "portal"))
+        choice = backends.choose_backends(env, portal=True, mutter=True)
+        self.assertEqual(choice.input, "mutter")
 
     def test_kde_wayland_portal(self):
         env = self._env(
@@ -383,6 +385,57 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual((frame.width, frame.height), (1280, 720))
         self.assertEqual(png_dimensions(frame.png), (1280, 720))
         self.assertGreater(len(frame.png), 100)
+
+    def test_capture_crop_origin_and_mapping(self):
+        from swoop.executor import Executor
+        from swoop.grammar import parse_line
+        from swoop.screen import Screen
+        screen = Screen("portal", crop_rect=(1920, 0, 2560, 1440))
+        screen._grab = lambda: synthetic_frame(4480, 1440).png
+        frame = screen.capture()
+        self.assertEqual(frame.origin, (1920, 0))
+        self.assertEqual(frame.displays, [(0, 0, 2560, 1440)])
+        executor = Executor(mode="drive", backend="mutter")
+        executor.frame_size = (frame.width, frame.height)
+        executor.display_size = (2560, 1440)
+        executor.frame_origin = frame.origin
+        self.assertEqual(executor.map_point(frame.width // 2,
+                                            frame.height // 2),
+                         (3200, 720))
+        self.assertEqual(parse_line('type "milk\\neggs"').args,
+                         ["milk\neggs"])
+
+    def test_displays_carry_real_desktop_size(self):
+        # Downscaled frame, but displays must report the original
+        # desktop size so screenshot pixels map to screen points.
+        from swoop.screen import Screen
+        screen = Screen("portal", max_width=800)
+        screen._grab = lambda: synthetic_frame(1600, 900).png
+        frame = screen.capture()
+        self.assertEqual(frame.width, 800)
+        self.assertEqual(frame.displays, [(0, 0, 1600, 900)])
+
+
+class OpenVerbTest(unittest.TestCase):
+    def test_open_grammar_and_dry_run(self):
+        from swoop.executor import Executor
+        from swoop.grammar import parse_line
+        cmd = parse_line('open "Text Editor"')
+        self.assertEqual((cmd.verb, cmd.args), ("open", ["Text Editor"]))
+        result = Executor(mode="dry-run").execute(cmd)
+        self.assertTrue(result.ok)
+        self.assertFalse(result.injected)
+
+
+class PortalStreamTest(unittest.TestCase):
+    def test_pick_stream_dual_monitor(self):
+        from swoop.executor import keysym_for, pick_stream
+        streams = [(1, 0, 0, 1920, 1080), (2, 1920, 0, 2560, 1440)]
+        self.assertEqual(pick_stream(streams, 3000, 700), (2, 1080, 700))
+        self.assertEqual(pick_stream(streams, 100, 100), (1, 100, 100))
+        self.assertIsNone(pick_stream([], 0, 0))
+        self.assertEqual(keysym_for("\n"), 0xFF0D)
+        self.assertEqual(keysym_for("a"), ord("a"))
 
 
 class DemoAgentTest(unittest.TestCase):

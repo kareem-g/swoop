@@ -144,6 +144,14 @@ def ensure_brain(settings: Settings) -> subprocess.Popen | None:
 def main() -> int:
     try:
         import gi
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+        GLib.set_prgname("swoop")
+        GLib.set_application_name("Swoop")
+    except Exception:
+        pass
+    try:
+        import gi
         gi.require_version("Gtk", "4.0")
         return _main_gtk4()
     except Exception:
@@ -487,6 +495,9 @@ def _main_gtk4() -> int:
                 self._append_log(f"heard: {msg.get('text', '')}")
             elif kind == "command":
                 self.companion.set_state("working")
+                point = msg.get("point")
+                if point:
+                    self.companion.fly_to(int(point[0]), int(point[1]))
                 self._append_log(f"-> {msg.get('command', '')}")
             elif kind == "confirm":
                 self._confirm_pill(msg.get("command", ""),

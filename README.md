@@ -107,7 +107,7 @@ click X Y [left|right|middle] [xN]
 double X Y
 drag X1 Y1 X2 Y2
 scroll X Y DX DY
-type "text to type"
+type "text to type"      (\n inside the quotes = new line)
 press KEY  |  press ctrl+l
 hold KEY | release KEY | hold mouse | release mouse
 wait MS
@@ -116,6 +116,7 @@ say "..."                tell the user
 note "..."               remember for later turns
 task add "..." | task activate N | task done [N]
 press #N | type #N "..." | focus #N    accessibility elements
+open "App Name"          launch a desktop application by name
 done "..."               finished, with a summary
 ```
 
@@ -168,7 +169,7 @@ confirmed in the GUI.
 
 | Environment | Capture | Input | Overlay / tray | Notes |
 | --- | --- | --- | --- | --- |
-| GNOME Wayland | portal | portal RemoteDesktop | window / AppIndicator if present | consent prompt once |
+| GNOME Wayland | portal | Mutter RemoteDesktop (portal fallback) | window / AppIndicator if present | no consent prompt on Mutter path |
 | KDE Plasma Wayland | portal | portal RemoteDesktop | layer-shell if present / tray | consent prompt once |
 | Sway / Hyprland (wlroots) | grim | ydotool (uinput) | layer-shell | needs ydotoold + input group |
 | X11 (any desktop) | mss / scrot / import | xdotool | always-on-top window | global Ctrl+Space grab |
@@ -178,9 +179,12 @@ Audio: PipeWire, then PulseAudio, then ALSA. GUI: GTK4 + libadwaita
 preferred, GTK3 fallback, zero GUI deps for CLI/brain/MCP.
 
 Verified on real hardware 2026-12-15: Ubuntu 24.04, GNOME Wayland,
-dual display — install, `doctor`, `demo`, portal frame capture, and
-the GUI + companion windows all work. Other rows are covered by
-backend-selection tests.
+dual display — install, `doctor`, `demo`, portal frame capture, the
+GUI + companion windows, and a live Drive task end to end (planner
+opened Text Editor, created a new document, typed a grocery list;
+done verified against a fresh frame). Multi-monitor desktops can
+limit capture to one monitor with `SWOOP_CAPTURE_CROP=x,y,w,h`.
+Other rows are covered by backend-selection tests.
 
 ## FAQ
 

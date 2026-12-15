@@ -77,10 +77,11 @@ class ExecResult:
 @dataclass
 class Executor:
     mode: str = "dry-run"
-    backend: str = "none"       # portal|ydotool|xdotool|none
+    backend: str = "none"       # mutter|portal|ydotool|xdotool|none
     target_app: str = ""
     frame_size: tuple = (1280, 720)
     display_size: tuple = (1280, 720)
+    frame_origin: tuple = (0, 0)  # desktop coords of frame top-left
     elements: list = field(default_factory=list)
     on_point: object = None     # callable(x, y, verb) for the companion
     _held_keys: set = field(default_factory=set)
@@ -93,7 +94,8 @@ class Executor:
         dw, dh = self.display_size
         if not fw or not fh:
             return (x, y)
-        return (round(x * dw / fw), round(y * dh / fh))
+        ox, oy = self.frame_origin
+        return (ox + round(x * dw / fw), oy + round(y * dh / fh))
 
     def release_all(self) -> None:
         """Stop path: release every held key/button, whatever the mode."""
@@ -131,9 +133,46 @@ class Executor:
                 pass
         if self.mode == "dry-run":
             return ExecResult(True, f"[dry-run] {cmd.describe()}")
+        if verb == "open":
+            try:
+                return ExecResult(True, self._launch_app(str(cmd.args[0])),
+                                  injected=True)
+            except Exception as exc:
+                return ExecResult(False, str(exc))
         if self.mode == "background":
             return self._execute_background(cmd)
         return self._execute_drive(cmd)
+
+    def _launch_app(self, name: str) -> str:
+        """Launch a desktop app by display name or desktop-file id."""
+        wanted = name.strip().lower()
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio
+            apps = Gio.AppInfo.get_all()
+            exact = [a for a in apps
+                     if (a.get_display_name() or "").lower() == wanted
+                     or (a.get_id() or "").lower() == wanted
+                     or (a.get_id() or "").lower() == wanted + ".desktop"]
+            partial = [a for a in apps
+                       if wanted in (a.get_display_name() or "").lower()
+                       or wanted.replace(" ", "-")
+                       in (a.get_id() or "").lower()]
+            for app in exact + partial:
+                if app.should_show() and app.launch([], None):
+                    return f"launched {app.get_display_name()}"
+        except Exception:
+            pass
+        # Fallback: gtk-launch by id-ish name.
+        for candidate in (wanted.replace(" ", "-"),
+                          "org.gnome." + wanted.replace(" ", "")):
+            try:
+                self._run(["gtk-launch", candidate])
+                return f"launched {candidate} via gtk-launch"
+            except Exception:
+                continue
+        raise RuntimeError(f"no desktop app matching {name!r}")
 
     # ---------------------------------------------------------- background
     def _element(self, n: int):
@@ -252,6 +291,10 @@ class Executor:
             return f"released {cmd.args[0]}"
         raise RuntimeError(f"unsupported verb {verb}")
 
+    def _remote(self):
+        return mutter_input() if self.backend == "mutter" \
+            else portal_input()
+
     # ----------------------------------------------------- backend primitives
     def _run(self, argv: list[str]) -> None:
         proc = subprocess.run(argv, capture_output=True, text=True,
@@ -267,8 +310,8 @@ class Executor:
         elif self.backend == "ydotool":
             self._run(["ydotool", "mousemove", "--absolute",
                        "-x", str(x), "-y", str(y)])
-        elif self.backend == "portal":
-            portal_input().move(x, y)
+        elif self.backend in ("portal", "mutter"):
+            self._remote().move(x, y)
         else:
             raise RuntimeError("no input backend")
 
@@ -288,8 +331,8 @@ class Executor:
         elif self.backend == "ydotool":
             code = {"left": 272, "right": 273, "middle": 274}[button]
             self._run(["ydotool", "key", f"{code}:{1 if down else 0}"])
-        elif self.backend == "portal":
-            portal_input().button(button, down)
+        elif self.backend in ("portal", "mutter"):
+            self._remote().button(button, down)
 
     def _scroll(self, dx: int, dy: int) -> None:
         if self.backend == "xdotool":
@@ -304,16 +347,16 @@ class Executor:
         elif self.backend == "ydotool":
             self._run(["ydotool", "mousemove", "--wheel",
                        "-x", str(dx), "-y", str(dy)])
-        elif self.backend == "portal":
-            portal_input().scroll(dx, dy)
+        elif self.backend in ("portal", "mutter"):
+            self._remote().scroll(dx, dy)
 
     def _type_text(self, text: str) -> None:
         if self.backend == "xdotool":
             self._run(["xdotool", "type", "--delay", "12", "--", text])
         elif self.backend == "ydotool":
             self._run(["ydotool", "type", "--key-delay", "12", "--", text])
-        elif self.backend == "portal":
-            portal_input().type_text(text)
+        elif self.backend in ("portal", "mutter"):
+            self._remote().type_text(text)
 
     def _press(self, key: str) -> None:
         if self.backend == "xdotool":
@@ -325,8 +368,8 @@ class Executor:
             seq = [f"{c}:1" for c in codes] + \
                   [f"{c}:0" for c in reversed(codes)]
             self._run(["ydotool", "key", *seq])
-        elif self.backend == "portal":
-            portal_input().press(key)
+        elif self.backend in ("portal", "mutter"):
+            self._remote().press(key)
 
     def _key_event(self, key: str, down: bool) -> None:
         if self.backend == "xdotool":
@@ -337,8 +380,8 @@ class Executor:
             if code is None:
                 raise RuntimeError(f"unknown key {key!r}")
             self._run(["ydotool", "key", f"{code}:{1 if down else 0}"])
-        elif self.backend == "portal":
-            portal_input().key_event(key, down)
+        elif self.backend in ("portal", "mutter"):
+            self._remote().key_event(key, down)
 
 
 def pointer_position(backend: str) -> tuple[int, int] | None:
@@ -356,17 +399,67 @@ def pointer_position(backend: str) -> tuple[int, int] | None:
 
 
 # --------------------------------------------------------------- portal input
+def pick_stream(streams: list, x: int, y: int):
+    """Choose the portal stream containing desktop point (x, y).
+
+    streams: [(stream_id, pos_x, pos_y, width, height), ...]
+    Returns (stream_id, local_x, local_y) or None when no streams.
+    """
+    if not streams:
+        return None
+    for sid, px, py, w, h in streams:
+        if px <= x < px + w and py <= y < py + h:
+            return sid, x - px, y - py
+    sid, px, py, w, h = streams[0]
+    return sid, min(max(x - px, 0), max(w - 1, 0)), \
+        min(max(y - py, 0), max(h - 1, 0))
+
+
+KEYSYMS = {"\n": 0xFF0D, "\r": 0xFF0D, "\t": 0xFF09, "\x1b": 0xFF1B,
+           "\x7f": 0xFFFF}
+
+
+def keysym_for(ch: str) -> int:
+    return KEYSYMS.get(ch, ord(ch))
+
+
 class PortalInput:
     """xdg-desktop-portal RemoteDesktop session (Wayland GNOME/KDE).
 
-    Creating the session shows the compositor's consent prompt once.
+    Creating the session shows the compositor's consent prompt once;
+    a restore token (persist_mode) makes later sessions silent where
+    the portal supports it. ScreenCast sources are selected on the
+    same session so absolute pointer motion has a stream to address.
     The session is kept for the process lifetime.
     """
 
     def __init__(self) -> None:
         self._bus = None
         self._session = None
+        self._streams: list = []
         self._error = ""
+
+    # restore token: a portal capability, stored 0600 in the data dir
+    def _token_path(self):
+        from .config import data_dir
+        return data_dir() / "portal-restore-token"
+
+    def _load_token(self) -> str:
+        try:
+            return self._token_path().read_text().strip()
+        except Exception:
+            return ""
+
+    def _save_token(self, token: str) -> None:
+        if not token:
+            return
+        try:
+            path = self._token_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(token)
+            path.chmod(0o600)
+        except Exception:
+            pass
 
     def _ensure(self) -> None:
         if self._session:
@@ -383,7 +476,8 @@ class PortalInput:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self._bus, self._Gio, self._GLib = bus, Gio, GLib
 
-        def request(method: str, variant, timeout_s: int = 30) -> dict:
+        def request(interface: str, method: str, variant,
+                    timeout_s: int = 60) -> dict:
             token = f"swoop{int(time.time() * 1000) % 10_000_000}"
             sender = bus.get_unique_name().lstrip(":").replace(".", "_")
             handle = (f"/org/freedesktop/portal/desktop/request/"
@@ -404,7 +498,7 @@ class PortalInput:
                 bus.call_sync(
                     "org.freedesktop.portal.Desktop",
                     "/org/freedesktop/portal/desktop",
-                    "org.freedesktop.portal.RemoteDesktop", method,
+                    interface, method,
                     variant(token), None, Gio.DBusCallFlags.NONE,
                     15000, None)
                 GLib.timeout_add(timeout_s * 1000, loop.quit)
@@ -417,21 +511,59 @@ class PortalInput:
                     "approve the system prompt once, then retry")
             return result.get("results", {})
 
-        created = request("CreateSession", lambda token: GLib.Variant(
+        rd = "org.freedesktop.portal.RemoteDesktop"
+        created = request(rd, "CreateSession", lambda token: GLib.Variant(
             "(a{sv})", ({"handle_token": GLib.Variant("s", token),
                          "session_handle_token": GLib.Variant(
                              "s", token + "s")},)))
         session = created.get("session_handle", "")
         if not session:
             raise RuntimeError("portal did not return a session")
-        request("SelectDevices", lambda token: GLib.Variant(
-            "(oa{sv})", (session, {
-                "handle_token": GLib.Variant("s", token),
-                "types": GLib.Variant("u", 3),  # keyboard | pointer
-            })))
-        request("Start", lambda token: GLib.Variant(
+        restore = self._load_token()
+
+        def persist_opts(token):
+            opts = {"handle_token": GLib.Variant("s", token),
+                    "persist_mode": GLib.Variant("u", 2)}
+            if restore:
+                opts["restore_token"] = GLib.Variant("s", restore)
+            return opts
+
+        def select_devices(token):
+            opts = persist_opts(token)
+            opts["types"] = GLib.Variant("u", 3)  # keyboard | pointer
+            return GLib.Variant("(oa{sv})", (session, opts))
+
+        request(rd, "SelectDevices", select_devices)
+        # ScreenCast sources on the same session: absolute motion is
+        # addressed per stream. Best-effort — keyboard/button still
+        # work without it, and move() falls back to stream 0.
+        try:
+            def select_sources(token):
+                opts = persist_opts(token)
+                opts["types"] = GLib.Variant("u", 1)      # monitor
+                opts["multiple"] = GLib.Variant("b", True)
+                opts["cursor_mode"] = GLib.Variant("u", 2)  # embedded
+                return GLib.Variant("(oa{sv})", (session, opts))
+
+            request("org.freedesktop.portal.ScreenCast",
+                    "SelectSources", select_sources)
+        except Exception:
+            pass
+        started = request(rd, "Start", lambda token: GLib.Variant(
             "(osa{sv})", (session, "", {
                 "handle_token": GLib.Variant("s", token)})))
+        self._save_token(started.get("restore_token", ""))
+        streams = []
+        for entry in started.get("streams", []) or []:
+            try:
+                sid, props = entry
+                pos = props.get("position", (0, 0))
+                size = props.get("size", (0, 0))
+                streams.append((int(sid), int(pos[0]), int(pos[1]),
+                                int(size[0]), int(size[1])))
+            except Exception:
+                continue
+        self._streams = streams
         self._session = session
 
     def _call(self, method: str, variant) -> None:
@@ -443,11 +575,15 @@ class PortalInput:
             None, self._Gio.DBusCallFlags.NONE, 5000, None)
 
     def move(self, x: int, y: int) -> None:
-        GLib = self._GLib if self._session else None
         self._ensure()
-        GLib = self._GLib
-        self._call("NotifyPointerMotionAbsolute", GLib.Variant(
-            "(oa{sv}udd)", (self._session, {}, 0, float(x), float(y))))
+        picked = pick_stream(self._streams, x, y)
+        if picked is None:
+            sid, lx, ly = 0, x, y
+        else:
+            sid, lx, ly = picked
+        self._call("NotifyPointerMotionAbsolute", self._GLib.Variant(
+            "(oa{sv}udd)", (self._session, {}, sid,
+                            float(lx), float(ly))))
 
     def button(self, button: str, down: bool) -> None:
         self._ensure()
@@ -476,10 +612,10 @@ class PortalInput:
             self.key_event(part.strip(), False)
 
     def type_text(self, text: str) -> None:
-        # Keysight via keycode is layout-dependent; use keysyms instead.
+        # Keysyms are layout-independent for printable text.
         self._ensure()
         for ch in text:
-            keysym = ord(ch)
+            keysym = keysym_for(ch)
             for state in (1, 0):
                 self._call("NotifyKeyboardKeysym", self._GLib.Variant(
                     "(oa{sv}iu)", (self._session, {}, keysym, state)))
@@ -494,3 +630,150 @@ def portal_input() -> PortalInput:
     if _PORTAL is None:
         _PORTAL = PortalInput()
     return _PORTAL
+
+
+# --------------------------------------------------------------- mutter input
+class MutterInput:
+    """GNOME Mutter RemoteDesktop + ScreenCast over D-Bus.
+
+    Native GNOME path: no consent prompt, absolute pointer motion
+    addressed per monitor stream, keyboard by keycode/keysym. Works
+    on any GNOME Wayland session where the Mutter interfaces answer.
+    """
+
+    def __init__(self) -> None:
+        self._bus = None
+        self._rd = None          # remote-desktop session path
+        self._streams: list = []  # [(stream_path, x, y, w, h)]
+        self._error = ""
+
+    def _ensure(self) -> None:
+        if self._rd:
+            return
+        if self._error:
+            raise RuntimeError(self._error)
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+        except Exception as exc:
+            self._error = "mutter input needs PyGObject (gi)"
+            raise RuntimeError(self._error) from exc
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._bus, self._Gio, self._GLib = bus, Gio, GLib
+
+        def call(dest, path, iface, method, variant=None):
+            return bus.call_sync(dest, path, iface, method, variant,
+                                 None, Gio.DBusCallFlags.NONE, 10000, None)
+
+        self._call_raw = call
+        # Logical monitors: position + size + connector names.
+        state = call("org.gnome.Mutter.DisplayConfig",
+                     "/org/gnome/Mutter/DisplayConfig",
+                     "org.gnome.Mutter.DisplayConfig",
+                     "GetCurrentState").unpack()
+        _serial, monitors, logical, _props = state
+        mode_size = {}
+        for mon in monitors:
+            connector = mon[0][0]
+            for mode in mon[1]:
+                if mode[6].get("is-current"):
+                    mode_size[connector] = (mode[1], mode[2])
+        rd = call("org.gnome.Mutter.RemoteDesktop",
+                  "/org/gnome/Mutter/RemoteDesktop",
+                  "org.gnome.Mutter.RemoteDesktop",
+                  "CreateSession").unpack()[0]
+        sid = call("org.gnome.Mutter.RemoteDesktop", rd,
+                   "org.freedesktop.DBus.Properties", "Get",
+                   GLib.Variant(
+                       "(ss)",
+                       ("org.gnome.Mutter.RemoteDesktop.Session",
+                        "SessionId"))).unpack()[0]
+        sc = call("org.gnome.Mutter.ScreenCast",
+                  "/org/gnome/Mutter/ScreenCast",
+                  "org.gnome.Mutter.ScreenCast", "CreateSession",
+                  GLib.Variant("(a{sv})", (
+                      {"remote-desktop-session-id":
+                       GLib.Variant("s", sid)},))).unpack()[0]
+        streams = []
+        for entry in logical:
+            x, y, scale = entry[0], entry[1], entry[2] or 1.0
+            for mon in entry[5]:
+                connector = mon[0]
+                stream = call("org.gnome.Mutter.ScreenCast", sc,
+                              "org.gnome.Mutter.ScreenCast.Session",
+                              "RecordMonitor",
+                              GLib.Variant("(sa{sv})",
+                                           (connector, {}))).unpack()[0]
+                w, h = mode_size.get(connector, (1920, 1080))
+                streams.append((stream, int(x), int(y),
+                                int(w / scale), int(h / scale)))
+        # Starting the remote-desktop session starts the linked
+        # screencast session with it.
+        call("org.gnome.Mutter.RemoteDesktop", rd,
+             "org.gnome.Mutter.RemoteDesktop.Session", "Start")
+        self._streams = streams
+        self._rd = rd
+
+    def _notify(self, method: str, variant) -> None:
+        self._ensure()
+        self._call_raw("org.gnome.Mutter.RemoteDesktop", self._rd,
+                       "org.gnome.Mutter.RemoteDesktop.Session",
+                       method, variant)
+
+    def move(self, x: int, y: int) -> None:
+        self._ensure()
+        picked = pick_stream(self._streams, x, y)
+        if picked is None:
+            raise RuntimeError("mutter: no monitor streams")
+        stream, lx, ly = picked
+        self._notify("NotifyPointerMotionAbsolute",
+                     self._GLib.Variant("(sdd)",
+                                        (stream, float(lx), float(ly))))
+
+    def button(self, button: str, down: bool) -> None:
+        self._ensure()
+        code = {"left": 272, "right": 273, "middle": 274}[button]
+        self._notify("NotifyPointerButton",
+                     self._GLib.Variant("(ib)", (code, down)))
+
+    def scroll(self, dx: int, dy: int) -> None:
+        self._ensure()
+        # Mutter axis flags: 0 = continuous. Scale steps to pixels.
+        self._notify("NotifyPointerAxis",
+                     self._GLib.Variant("(ddu)", (float(dx * 10),
+                                                  float(dy * 10), 0)))
+
+    def key_event(self, key: str, down: bool) -> None:
+        self._ensure()
+        code = evdev_code(key)
+        if code is None:
+            raise RuntimeError(f"unknown key {key!r}")
+        self._notify("NotifyKeyboardKeycode",
+                     self._GLib.Variant("(ub)", (code, down)))
+
+    def press(self, key: str) -> None:
+        parts = key.split("+")
+        for part in parts:
+            self.key_event(part.strip(), True)
+        for part in reversed(parts):
+            self.key_event(part.strip(), False)
+
+    def type_text(self, text: str) -> None:
+        self._ensure()
+        for ch in text:
+            keysym = keysym_for(ch)
+            for state in (True, False):
+                self._notify("NotifyKeyboardKeysym",
+                             self._GLib.Variant("(ub)", (keysym, state)))
+            time.sleep(0.01)
+
+
+_MUTTER: MutterInput | None = None
+
+
+def mutter_input() -> MutterInput:
+    global _MUTTER
+    if _MUTTER is None:
+        _MUTTER = MutterInput()
+    return _MUTTER

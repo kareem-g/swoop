@@ -29,10 +29,13 @@ class Element:
     app: str = ""
     _obj: object = None          # live AT-SPI object (not serialized)
 
-    def label(self) -> str:
+    def label(self, scale_x: float = 1.0, scale_y: float = 1.0,
+              origin_x: int = 0, origin_y: int = 0) -> str:
         name = self.name or "(unnamed)"
         return (f"#{self.index} {self.role} \"{name}\" "
-                f"at {self.x},{self.y} {self.w}x{self.h}")
+                f"at {round((self.x - origin_x) * scale_x)},"
+                f"{round((self.y - origin_y) * scale_y)} "
+                f"{round(self.w * scale_x)}x{round(self.h * scale_y)}")
 
     def same_as(self, other: "Element") -> bool:
         return (self.role == other.role and self.name == other.name
@@ -84,7 +87,10 @@ def list_apps() -> list[str]:
 
 def list_elements(target_app: str = "",
                   limit: int = MAX_ELEMENTS) -> list[Element]:
-    """Walk the target app's accessibility tree (bounded, shallow-first)."""
+    """Walk accessibility trees (bounded). Focused app and the shell
+    (dock/overview) come first so the element budget is spent where
+    the planner can act; duplicates (same app/role/name, e.g. a dock
+    mirrored on two monitors) are listed once."""
     if not available():
         return []
     Atspi = _atspi()
@@ -98,32 +104,58 @@ def list_elements(target_app: str = "",
         if target_app and target_app.lower() not in name.lower():
             continue
         roots.append((name, app))
+    if not target_app:
+        focused = focused_app_name()
+
+        def rank(item):
+            name = item[0]
+            if focused and name == focused:
+                return 0
+            if name in ("gnome-shell", "plasmashell"):
+                return 1
+            return 2
+
+        roots.sort(key=rank)
     elements: list[Element] = []
-    queue = [(name, root, 0) for name, root in roots]
-    while queue and len(elements) < limit:
-        app_name, obj, depth = queue.pop(0)
-        try:
-            role = (obj.get_role_name() or "").lower()
-            states = obj.get_state_set()
-            showing = states.contains(Atspi.StateType.SHOWING)
-            if role in INTERESTING_ROLES and showing:
-                comp = obj.get_component_iface()
-                x = y = w = h = 0
-                if comp is not None:
-                    rect = comp.get_extents(Atspi.CoordType.SCREEN)
-                    x, y, w, h = rect.x, rect.y, rect.width, rect.height
-                if w > 0 and h > 0:
-                    elements.append(Element(
-                        index=len(elements) + 1, role=role,
-                        name=(obj.get_name() or "")[:80],
-                        x=x, y=y, w=w, h=h, app=app_name, _obj=obj))
-            if depth < 12:
-                for i in range(min(obj.get_child_count(), 200)):
-                    child = obj.get_child_at_index(i)
-                    if child is not None:
-                        queue.append((app_name, child, depth + 1))
-        except Exception:
-            continue
+    seen: set = set()
+    for app_name, root in roots:
+        if len(elements) >= limit:
+            break
+        # Breadth-first within one app, apps in rank order.
+        queue = [(root, 0)]
+        while queue and len(elements) < limit:
+            obj, depth = queue.pop(0)
+            try:
+                role = (obj.get_role_name() or "").lower()
+                states = obj.get_state_set()
+                showing = states.contains(Atspi.StateType.SHOWING)
+                if role in INTERESTING_ROLES and showing:
+                    comp = obj.get_component_iface()
+                    x = y = w = h = 0
+                    if comp is not None:
+                        rect = comp.get_extents(Atspi.CoordType.SCREEN)
+                        x, y, w, h = (rect.x, rect.y,
+                                      rect.width, rect.height)
+                    name = (obj.get_name() or "")[:80]
+                    # Skip tiny unnamed text (top-bar clock/labels);
+                    # keep large unnamed text areas (documents).
+                    tiny_text = role == "text" and not name.strip() \
+                        and w < 200 and h < 100
+                    key = (app_name, role, name)
+                    if not tiny_text and w > 0 and h > 0 and not (
+                            name.strip() and key in seen):
+                        seen.add(key)
+                        elements.append(Element(
+                            index=len(elements) + 1, role=role,
+                            name=name, x=x, y=y, w=w, h=h,
+                            app=app_name, _obj=obj))
+                if depth < 12:
+                    for i in range(min(obj.get_child_count(), 200)):
+                        child = obj.get_child_at_index(i)
+                        if child is not None:
+                            queue.append((child, depth + 1))
+            except Exception:
+                continue
     return elements
 
 
@@ -137,6 +169,13 @@ def _reverify(element: Element, target_app: str) -> Element | None:
 
 class ElementChanged(RuntimeError):
     pass
+
+
+def _grab_focus(comp) -> bool:
+    try:
+        return bool(comp.grab_focus())
+    except Exception:
+        return False
 
 
 def press_element(element: Element, target_app: str = "") -> str:
@@ -157,7 +196,7 @@ def press_element(element: Element, target_app: str = "") -> str:
         if action.do_action(chosen):
             return f"pressed {fresh.label()}"
     comp = fresh._obj.get_component_iface()
-    if comp is not None and comp.grab_focus():
+    if comp is not None and _grab_focus(comp):
         return f"focused {fresh.label()} (no press action exposed)"
     raise ElementChanged(f"element #{element.index} exposes no action")
 
@@ -168,7 +207,7 @@ def focus_element(element: Element, target_app: str = "") -> str:
         raise ElementChanged(
             f"element #{element.index} changed or vanished; refusing")
     comp = fresh._obj.get_component_iface()
-    if comp is not None and comp.grab_focus():
+    if comp is not None and _grab_focus(comp):
         return f"focused {fresh.label()}"
     raise ElementChanged(f"element #{element.index} cannot take focus")
 
@@ -184,7 +223,7 @@ def insert_text(element: Element, text: str, target_app: str = "") -> str:
     if editable is not None:
         comp = fresh._obj.get_component_iface()
         if comp is not None:
-            comp.grab_focus()
+            _grab_focus(comp)
         if editable.insert_text(0, text, len(text)):
             return f"inserted text into {fresh.label()}"
     raise ElementChanged(

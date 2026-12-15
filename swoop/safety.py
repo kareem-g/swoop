@@ -48,7 +48,7 @@ def assess(cmd: Command, context_text: str = "",
             return Risk("block",
                         f"coordinates {x},{y} outside frame {w}x{h}")
     haystacks = [element_label]
-    if cmd.verb in ("type", "type_elem", "say", "note"):
+    if cmd.verb in ("type", "type_elem", "say", "note", "open"):
         haystacks.append(str(cmd.args[-1]))
     for text in haystacks:
         m = _RISKY_RE.search(text or "")

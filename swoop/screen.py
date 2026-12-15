@@ -30,6 +30,7 @@ class Frame:
     backend: str = ""
     masked: bool = False
     displays: list = field(default_factory=list)  # [(x,y,w,h), ...]
+    origin: tuple = (0, 0)  # desktop coords of frame top-left (crop)
 
     @property
     def size_kb(self) -> float:
@@ -94,10 +95,21 @@ class CaptureError(RuntimeError):
 
 class Screen:
     def __init__(self, backend: str, exclude_apps: list[str] | None = None,
-                 max_width: int = 1600) -> None:
+                 max_width: int = 1600,
+                 crop_rect: tuple | None = None) -> None:
         self.backend = backend
         self.exclude_apps = [a.lower() for a in (exclude_apps or [])]
         self.max_width = max_width
+        # Optional capture region "x,y,w,h" (desktop pixels), e.g. one
+        # monitor of a multi-monitor desktop: SWOOP_CAPTURE_CROP.
+        if crop_rect is None and os.environ.get("SWOOP_CAPTURE_CROP"):
+            try:
+                crop_rect = tuple(int(v) for v in
+                                  os.environ["SWOOP_CAPTURE_CROP"].split(","))
+                assert len(crop_rect) == 4
+            except Exception:
+                crop_rect = None
+        self.crop_rect = crop_rect
         self._last_hash = ""
         self._last_frame: Frame | None = None
 
@@ -108,13 +120,23 @@ class Screen:
                 "no capture backend available; run `swoop doctor`")
         started = time.monotonic()
         png = self._grab()
+        origin = (0, 0)
+        if self.crop_rect:
+            cx, cy, cw, ch = self.crop_rect
+            png = crop(png, cx, cy, cw, ch)
+            origin = (cx, cy)
+        orig_w, orig_h = png_dimensions(png)
         png = downscale(png, self.max_width)
         w, h = png_dimensions(png)
         masked = self._should_mask()
         if masked:
             png = _blank_png(w or 1280, h or 720)
+        # displays carries the REAL desktop size (pre-downscale) so the
+        # executor can map screenshot pixels back to screen points.
         frame = Frame(png=png, width=w, height=h, backend=self.backend,
-                      masked=masked, displays=self._displays(w, h))
+                      masked=masked,
+                      displays=self._displays(orig_w or w, orig_h or h),
+                      origin=origin)
         frame.capture_ms = (time.monotonic() - started) * 1000  # type: ignore
         self._last_frame = frame
         return frame

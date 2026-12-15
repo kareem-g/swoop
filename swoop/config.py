@@ -52,6 +52,7 @@ class Settings:
     target_app: str = ""                  # AT-SPI app name for Background
     exclude_apps: list = field(default_factory=list)
     max_turns: int = 40
+    max_commands_per_turn: int = 40
     confirm_countdown_s: int = 5
 
     @classmethod

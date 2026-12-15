@@ -86,7 +86,7 @@ def portal_available(env: Environment, which=shutil.which) -> bool:
 class BackendChoice:
     capture: str = "none"     # portal|grim|gnome-screenshot|mss|scrot|import|none
     capture_why: str = ""
-    input: str = "none"       # portal|ydotool|xdotool|none
+    input: str = "none"       # mutter|portal|ydotool|xdotool|none
     input_why: str = ""
     audio: str = "none"       # pipewire|pulse|alsa|none
     shortcut: str = "none"    # portal|x11-grab|in-app
@@ -94,13 +94,34 @@ class BackendChoice:
     tray: str = "none"        # appindicator|none
 
 
+def mutter_available(env: Environment, which=shutil.which) -> bool:
+    """GNOME Mutter RemoteDesktop reachable on the session bus."""
+    if not (env.is_wayland and env.compositor == "gnome"):
+        return False
+    if not which("gdbus"):
+        return False
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["gdbus", "introspect", "--session",
+             "--dest", "org.gnome.Mutter.RemoteDesktop",
+             "--object-path", "/org/gnome/Mutter/RemoteDesktop"],
+            capture_output=True, text=True, timeout=4)
+        return out.returncode == 0 and "CreateSession" in out.stdout
+    except Exception:
+        return False
+
+
 def choose_backends(env: Environment, portal: bool | None = None,
+                    mutter: bool | None = None,
                     has_mss: bool | None = None,
                     has_layer_shell: bool = False,
                     has_appindicator: bool = False) -> BackendChoice:
     """Pure selection logic (unit-tested with mocked environments)."""
     if portal is None:
         portal = portal_available(env)
+    if mutter is None:
+        mutter = mutter_available(env)
     if has_mss is None:
         try:
             import mss  # noqa: F401
@@ -134,8 +155,12 @@ def choose_backends(env: Environment, portal: bool | None = None,
         choice.capture_why = ("Wayland without portal/grim"
                               if env.is_wayland else "no capture tool found")
 
-    # --- input, priority: portal RemoteDesktop > ydotool > xdotool (X11)
-    if env.is_wayland and portal:
+    # --- input, priority: Mutter RemoteDesktop (GNOME, no consent
+    #     prompt) > portal RemoteDesktop > ydotool > xdotool (X11)
+    if env.is_wayland and mutter:
+        choice.input = "mutter"
+        choice.input_why = "Mutter RemoteDesktop (GNOME native)"
+    elif env.is_wayland and portal:
         choice.input = "portal"
         choice.input_why = "portal RemoteDesktop (asks consent once)"
     elif env.tools.get("ydotool"):

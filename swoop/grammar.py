@@ -16,6 +16,7 @@ Lines (coordinates are screenshot pixels):
   task add "..." | task activate N | task done [N]
   note "..."
   press #N | type #N "..." | focus #N     (accessibility element N)
+  open "App Name"                         (launch a desktop app)
 Blank lines and lines starting with # are ignored (but "#N" after a verb
 is an element reference, handled before comment stripping).
 """
@@ -114,8 +115,11 @@ def parse_line(line: str) -> Command | None:
                             " ".join(rest[1:])], raw)
         if not rest:
             raise ParseError(f"type needs text: {raw!r}")
-        return Command("type", [" ".join(rest)], raw)
-    if verb in ("say", "done", "note"):
+        text = " ".join(rest).replace("\\n", "\n").replace("\\t", "\t")
+        return Command("type", [text], raw)
+    if verb in ("say", "done", "note", "open"):
+        if verb == "open" and not rest:
+            raise ParseError(f"open needs an app name: {raw!r}")
         return Command(verb, [" ".join(rest)], raw)
     if verb == "press":
         if rest and _ELEM.match(rest[0]):
@@ -178,7 +182,7 @@ pixels in the screenshot you were given.
   double X Y
   drag X1 Y1 X2 Y2
   scroll X Y DX DY
-  type "text to type"
+  type "text to type"   (use \n inside the quotes for new lines)
   press KEY  or  press ctrl+l  (keys: enter esc tab space backspace delete
               up down left right home end pageup pagedown f1..f12, letters)
   hold KEY | release KEY | hold mouse | release mouse
@@ -189,6 +193,7 @@ pixels in the screenshot you were given.
   task add "..." | task activate N | task done [N]
   press #N | type #N "..." | focus #N   (numbered accessibility elements,
               only when a list is provided this turn)
+  open "App Name"       (launch a desktop application by name)
   done "..."             (task finished; summary for the user)
 Look at the fresh screenshot each turn before acting. Prefer element
 references (#N) when listed. Never guess coordinates you cannot see."""

@@ -28,6 +28,21 @@ or say so instead of guessing. Never type passwords. Stop and ask
 (say ...) before anything irreversible unless the user explicitly asked
 for that exact action.
 
+To open an app that is not already open, use: open "App Name", then
+wait 1500, then look at the next screenshot. Never click a corner or
+dock icon hoping for a launcher, and never search overview by typing
+(it opens files). NEVER type into an
+existing document or file: after opening an editor, ALWAYS press
+ctrl+n for a new empty document before typing anything, verify the
+new document is empty in the next screenshot, and only then type.
+Type the list exactly once; if done is rejected, fix what the
+verifier note says instead of typing the list again. Keep each turn
+short (at most ~12 commands) so you can verify with a fresh screenshot.
+For a list, type it in ONE type command with \n between items (about
+8-12 items with quantities is plenty), then done on the next turn once
+you see it. When the task is visibly complete in the screenshot, reply
+done "..." and nothing else. Do not repeat a step that already worked.
+
 """ + GRAMMAR_HELP
 
 
@@ -85,6 +100,7 @@ class Agent:
         else:
             frame = self.screen.capture()
         self.executor.frame_size = (frame.width, frame.height)
+        self.executor.frame_origin = frame.origin
         if frame.displays:
             _x, _y, w, h = frame.displays[0]
             self.executor.display_size = (w, h)
@@ -158,10 +174,24 @@ class Agent:
                 context_lines.append(f"  {i}. [{task.status}] {task.title}")
         if self.state.notes:
             context_lines.append("Notes: " + " | ".join(self.state.notes[-6:]))
-        if elements:
+        if self.executor.mode == "background":
             context_lines.append(
-                f"Accessibility elements in {self.settings.target_app or 'focused app'}:")
-            context_lines.extend("  " + el.label() for el in elements)
+                "Background mode: the pointer never moves. Use ONLY "
+                "press #N / type #N \"...\" / focus #N from the element "
+                "list below (plus say/note/done/wait). To open an app, "
+                "press the \"Show Apps\" element, then next turn press "
+                "the app's icon element. Plain click/type/press-key "
+                "commands will be refused.")
+        if elements:
+            dw, dh = self.executor.display_size
+            sx = frame.width / dw if dw else 1.0
+            sy = frame.height / dh if dh else 1.0
+            context_lines.append(
+                f"Accessibility elements in {self.settings.target_app or 'focused app'} "
+                "(coordinates are screenshot pixels):")
+            context_lines.extend(
+                "  " + el.label(sx, sy, frame.origin[0], frame.origin[1])
+                for el in elements)
         user_text = "\n".join(context_lines)
 
         turn = Turn(system=SYSTEM_PROMPT, user_text=user_text,
@@ -181,13 +211,25 @@ class Agent:
                 line, turn_no, log, frame, observation_ms,
                 self.provider.last_transport_ms, inference_ms, produced)
 
+        cap = max(1, self.settings.max_commands_per_turn)
         for chunk in self.provider.stream(turn):
             if self.control.stopped:
                 break
             for line in splitter.feed(chunk):
                 if handle(line):
                     finished = True
-            if finished:
+                if len(produced) >= 3 and \
+                        produced[-1] == produced[-2] == produced[-3]:
+                    self.state.notes.append(
+                        "same command 3x in a row; re-observing")
+                    break
+                if len(produced) >= cap:
+                    # Endless-turn guard: stop consuming this reply and
+                    # re-observe with a fresh screenshot next turn.
+                    self.state.notes.append(
+                        f"turn cut at {cap} commands; re-observing")
+                    break
+            if finished or len(produced) >= cap:
                 break
         if not finished:
             for line in splitter.flush():
@@ -284,7 +326,10 @@ class Agent:
             self._emit("say", text=str(cmd.args[0]))
 
         # Execute.
-        self._emit("command", command=cmd.raw, mode=self.executor.mode)
+        point = (self.executor.map_point(*cmd.point)
+                 if cmd.point is not None else None)
+        self._emit("command", command=cmd.raw, mode=self.executor.mode,
+                   point=list(point) if point else None)
         app_started = time.monotonic()
         result = self.executor.execute(cmd)
         timing.app_response_ms = (time.monotonic() - app_started) * 1000
@@ -310,6 +355,28 @@ class Agent:
         log.action(timing)
 
         if cmd.verb == "done":
+            if self.executor.mode != "dry-run" and not self.synthetic \
+                    and self.screen is not None:
+                try:
+                    fresh = self.screen.capture()
+                    verdict = self.decider.ask(
+                        "done",
+                        f"Request: {self.state.request}\n"
+                        f"Claimed summary: {cmd.args[0]}\n"
+                        "Look at the screenshot: is the requested result "
+                        "actually visible and complete (not typed into a "
+                        "wrong app or an existing file)?",
+                        image_png=fresh.png)
+                    if not verdict.answer:
+                        self.state.notes.append(
+                            "done rejected by verifier: result not "
+                            "visible in a new empty document; press "
+                            "ctrl+n, type the list once there, then done")
+                        self._emit("state", state="working",
+                                   summary="not verified done yet")
+                        return False
+                except Exception:
+                    pass
             self.state.done = True
             self.state.summary = str(cmd.args[0]) or "Done."
             return True

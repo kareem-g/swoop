@@ -83,18 +83,20 @@ class Decider:
         self.provider = provider
 
     def ask(self, kind: str, text: str,
-            options: list[str] | None = None) -> Decision:
+            options: list[str] | None = None,
+            image_png: bytes | None = None) -> Decision:
         if self.provider is None or self.provider.spec.vendor == "demo":
             return heuristic(kind, text, options)
         try:
-            return self._ask_provider(kind, text, options)
+            return self._ask_provider(kind, text, options, image_png)
         except Exception as exc:  # network/key trouble: never block on it
             fallback = heuristic(kind, text, options)
             fallback.detail = f"provider failed ({type(exc).__name__}); heuristic"
             return fallback
 
     def _ask_provider(self, kind: str, text: str,
-                      options: list[str] | None) -> Decision:
+                      options: list[str] | None,
+                      image_png: bytes | None = None) -> Decision:
         if kind == "pick":
             question = ("Pick exactly one of these options: "
                         + ", ".join(options or []))
@@ -104,8 +106,13 @@ class Decider:
             schema = '{"answer": true|false}'
         system = ("You are a fast decision checker. Reply with ONLY a JSON "
                   f"object like {schema}. No other text.")
-        raw = self.provider.complete(
-            system, f"Question: {question}\n\nText:\n{text}")
+        user = f"Question: {question}\n\nText:\n{text}"
+        if image_png:
+            from .providers import Turn
+            raw = "".join(self.provider.stream(Turn(
+                system=system, user_text=user, image_png=image_png)))
+        else:
+            raw = self.provider.complete(system, user)
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
             raise ValueError("no JSON in decider reply")
