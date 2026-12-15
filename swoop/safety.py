@@ -75,6 +75,10 @@ _KEY_PATTERNS = [
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"AIza[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+"),
+    # Cookie/session material (e.g. muse-mcp auth): never surface it.
+    re.compile(r"(?i)hatch_sess\S*"),
+    re.compile(r"(?i)\b(cookie|set-cookie|token|password)"
+               r"\s*[:=]\s*\S+"),
 ]
 
 
@@ -137,8 +141,10 @@ class StopControl:
 class EscListener:
     """Best-effort global Esc watcher.
 
-    Paths, in order: evdev (if installed and /dev/input readable),
-    pynput (if installed). The GUI registers its own key handler instead.
+    Paths, in order: evdev (Linux, if installed and /dev/input
+    readable), pynput (if installed; on macOS it needs the
+    Accessibility/Input Monitoring permission). The GUI registers
+    its own key handler instead.
     `available` tells the caller whether live mode may start at all.
     """
 

@@ -4,8 +4,8 @@
 # device or home access is requested. Background-mode AT-SPI needs the
 # accessibility bus. Build with:
 #   flatpak-builder --user --install --force-clean build-dir \
-#       packaging/si.minicode.swoop.yml
-app-id: si.minicode.swoop
+#       packaging/app.swoop.Swoop.yml
+app-id: app.swoop.Swoop
 runtime: org.gnome.Platform
 runtime-version: '47'
 sdk: org.gnome.Sdk
@@ -28,9 +28,9 @@ modules:
       - mkdir -p /app/lib/swoop
       - cp -R swoop assets /app/lib/swoop/
       - install -Dm644 assets/icon.png
-          /app/share/icons/hicolor/512x512/apps/si.minicode.swoop.png
-      - install -Dm644 packaging/si.minicode.swoop.desktop
-          /app/share/applications/si.minicode.swoop.desktop
+          /app/share/icons/hicolor/512x512/apps/app.swoop.Swoop.png
+      - install -Dm644 packaging/app.swoop.Swoop.desktop
+          /app/share/applications/app.swoop.Swoop.desktop
     sources:
       - type: dir
         path: ..

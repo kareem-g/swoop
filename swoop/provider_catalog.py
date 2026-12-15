@@ -13,7 +13,8 @@ from dataclasses import dataclass
 
 from .config import get_key
 from .providers import (DEFAULT_BASE, ProviderError,
-                        claude_session_status, muse_agent_status)
+                        claude_session_status, is_stdio_endpoint,
+                        muse_agent_status)
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,8 @@ CATALOG = (
                  ("my-model",), "local", base_url_field=True),
     ProviderInfo("muse-agent", "Muse (agent)",
                  "Delegate the whole task to your Muse agent over "
-                 "MCP — it controls this machine with its own tools",
+                 "MCP — local muse-mcp over stdio (one-click setup, "
+                 "no token) or a remote endpoint + bearer token",
                  ("default",), "agent", base_url_field=True),
     ProviderInfo("demo", "Demo", "Offline scripted model, no key",
                  ("scripted",), "offline"),
@@ -87,6 +89,32 @@ def split_config_string(text: str) -> tuple[str, str]:
     if vendor not in BY_VENDOR:
         return "demo", "scripted"
     return vendor, model.strip() or BY_VENDOR[vendor].models[0]
+
+
+def preset_options(vendor: str, model: str) -> tuple:
+    """Preset dropdown options, always including the configured
+    model/thread even when it is not a preset (e.g. a Muse
+    thread id) so the field shows it instead of resetting it."""
+    models = list(info_for(vendor).models)
+    model = (model or "").strip()
+    if model and model not in models:
+        models.append(model)
+    return tuple(models)
+
+
+def remembered_model(vendor: str, remembered: dict,
+                     configured_provider: str) -> str:
+    """Model/thread to show for a vendor: what the user last typed
+    for it, else the configured one when it is the active vendor,
+    else the first preset. Never silently resets a configured
+    custom model/thread to a preset."""
+    if remembered.get(vendor):
+        return remembered[vendor]
+    active_vendor, active_model = split_config_string(
+        configured_provider)
+    if vendor == active_vendor and active_model:
+        return active_model
+    return info_for(vendor).models[0]
 
 
 def base_url_env(vendor: str) -> str:
@@ -162,16 +190,25 @@ def check_provider(vendor: str, model: str = "", key: str = "",
             return LinkResult(False, "not logged in — run `claude` in "
                                      "a terminal and log in once")
         return LinkResult(False, status.detail)
-    key = key or get_key(vendor)
     if vendor == "muse-agent":
-        if not key:
-            return LinkResult(
-                False, "no bearer token yet — paste one above "
-                       "(stored in the keyring, never a file), or set "
-                       "SWOOP_MUSE_AGENT_TOKEN")
         base = base_url or default_base_url(vendor)
         if not base:
-            return LinkResult(False, "no MCP endpoint set")
+            return LinkResult(False, "no MCP endpoint set — run "
+                                     "`swoop setup-muse` for a "
+                                     "local one")
+        if is_stdio_endpoint(base):
+            # Local muse-mcp subprocess: no token, and never look
+            # one up in the keyring.
+            key = ""
+        else:
+            key = key or get_key(vendor)
+            if not key:
+                return LinkResult(
+                    False, "no bearer token yet — paste one above "
+                           "(stored in the keyring, never a file), "
+                           "set SWOOP_MUSE_AGENT_TOKEN, or use "
+                           "\"Set up Muse agent locally\" / "
+                           "`swoop setup-muse` (no token needed)")
         try:
             detail = (agent_status or muse_agent_status)(base, key)
         except ProviderError as exc:
@@ -181,6 +218,7 @@ def check_provider(vendor: str, model: str = "", key: str = "",
                 False, f"unreachable — {type(exc).__name__}; check "
                        "the MCP endpoint")
         return LinkResult(True, f"linked ✓ — {detail}")
+    key = key or get_key(vendor)
     if info.key_required and not key:
         return LinkResult(False, "no API key yet — paste one above "
                                  "(stored in the keyring, never a file)")

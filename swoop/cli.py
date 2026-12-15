@@ -1,4 +1,5 @@
-"""Command line: swoop doctor|demo|run|serve|mcp|replay|bench|gui.
+"""Command line: swoop doctor|demo|run|serve|mcp|replay|bench|gui|
+setup-muse.
 
 Dry-run is the default everywhere. --live (Drive) needs the settings
 opt-in, a working Esc-Esc stop, and confirms risky actions.
@@ -63,10 +64,13 @@ def _run_agent(request: str, mode: str, provider: str | None,
         control = StopControl()
         esc = EscListener(control)
         if not esc.start():
+            from . import mac
+            need = ("pynput in the venv plus Accessibility/Input "
+                    "Monitoring permission" if mac.is_macos() else
+                    "evdev with /dev/input readable, or pynput")
             print("Refusing --live: no global Esc-Esc stop available "
-                  "(need evdev with /dev/input readable, or pynput; "
-                  "the GUI provides its own Esc-Esc). Run "
-                  "`swoop doctor`.", file=sys.stderr)
+                  f"(need {need}; the GUI provides its own Esc-Esc). "
+                  "Run `swoop doctor`.", file=sys.stderr)
             return 2
         print("LIVE Drive mode. Esc twice stops everything.", flush=True)
     else:
@@ -107,6 +111,12 @@ def cmd_run(args) -> int:
         mode = "dry-run"
     else:
         mode = settings.mode if settings.mode != "drive" else "dry-run"
+    if mode == "background":
+        from . import mac
+        if mac.is_macos():
+            print(mac.BACKGROUND_UNAVAILABLE, file=sys.stderr,
+                  flush=True)
+            return 2
     if args.exclude_app:
         settings.exclude_apps = args.exclude_app
         settings.save()
@@ -226,8 +236,37 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def cmd_setup_muse(args) -> int:
+    """Install local muse-mcp, check login, configure + test."""
+    from .muse_setup import setup_muse_agent
+    print("Setting up the Muse agent locally (muse-mcp over "
+          "stdio; no remote endpoint, no token) ...", flush=True)
+    result = setup_muse_agent(
+        progress_cb=lambda text: print(f"  {text}", flush=True),
+        thread=getattr(args, "thread", None) or None,
+        update=bool(getattr(args, "update", False)))
+    print(flush=True)
+    if result.ok:
+        print(f"Done: {result.message}", flush=True)
+        print("Try it: swoop run --background --text \"...\" "
+              "(dry-run refuses to delegate).", flush=True)
+        return 0
+    if result.needs_auth:
+        print(f"Almost there: {result.message}", flush=True)
+        print("Next steps (only you can do these):", flush=True)
+        for index, step in enumerate(result.next_steps, 1):
+            print(f"  {index}. {step}", flush=True)
+        return 1
+    print(f"swoop: {result.message}", file=sys.stderr, flush=True)
+    return 1
+
+
 def cmd_gui(_args) -> int:
-    from .gui import main as gui_main
+    from . import mac
+    if mac.is_macos():
+        from .gui_mac import main as gui_main
+    else:
+        from .gui import main as gui_main
     return gui_main()
 
 
@@ -257,13 +296,24 @@ def cmd_capture(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swoop",
-        description="Swoop — Talk, it clicks. Linux voice+screen agent. "
-                    "Dry-run is the default.")
+        description="Swoop — Talk, it clicks. Voice+screen agent "
+                    "for Linux and macOS. Dry-run is the default.")
     parser.add_argument("--version", action="version",
                         version=f"swoop {__version__}")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("doctor", help="check what works here + fix commands")
+    setup_muse = sub.add_parser(
+        "setup-muse",
+        help="install muse-mcp locally, check your Muse login, "
+             "configure muse-agent over stdio (no token)")
+    setup_muse.add_argument(
+        "--thread", default="",
+        help="Muse thread alias/id to keep (default: preserve "
+             "the configured thread, else the main chat)")
+    setup_muse.add_argument(
+        "--update", action="store_true",
+        help="re-run the muse-mcp install to upgrade it")
     sub.add_parser("demo", help="scripted offline dry-run (no key/network)")
     sub.add_parser("gui", help="open the desktop app")
 
@@ -277,7 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
     group = run.add_mutually_exclusive_group()
     group.add_argument("--dry-run", action="store_true")
     group.add_argument("--background", action="store_true",
-                       help="AT-SPI actions inside the target app")
+                       help="AT-SPI actions inside the target app "
+                            "(Linux only; unavailable on macOS)")
     group.add_argument("--live", action="store_true",
                        help="Drive: real pointer/keyboard (opt-in)")
     run.add_argument("--provider", default=None,
@@ -321,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     parser = build_parser()
     args = parser.parse_args(argv)
-    handlers = {"doctor": cmd_doctor, "demo": cmd_demo, "run": cmd_run,
+    handlers = {"doctor": cmd_doctor, "demo": cmd_demo,
+                "setup-muse": cmd_setup_muse, "run": cmd_run,
                 "serve": cmd_serve, "mcp": cmd_mcp, "replay": cmd_replay,
                 "bench": cmd_bench, "gui": cmd_gui, "capture": cmd_capture}
     if args.command not in handlers:

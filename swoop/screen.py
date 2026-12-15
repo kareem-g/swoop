@@ -3,7 +3,8 @@
 Backends (chosen in backends.py): Mutter ScreenCast (GNOME, permanent
 -- no consent prompt), portal ScreenCast (persistent restore token,
 approve once), grim, gnome-screenshot,
-mss, scrot, ImageMagick import. Multi-display aware where the tool allows
+mss, scrot, ImageMagick import, and screencapture on macOS (main
+display; see mac.py). Multi-display aware where the tool allows
 (grim/mss enumerate outputs; others capture the whole desktop and the
 frame records that). Excluded apps: when the active app title matches an
 --exclude-app entry and we can read it (X11 via xdotool, AT-SPI focused
@@ -202,6 +203,11 @@ def capture_permission_status(backend: str) -> tuple[bool, str]:
                        "the restore token makes it permanent")
     if backend == "none":
         return False, "no capture backend"
+    if backend == "screencapture":
+        # Doctor probes this for real; the status alone cannot know.
+        return False, ("needs the Screen Recording permission "
+                       "(System Settings -> Privacy & Security -> "
+                       "Screen Recording); `swoop doctor` probes it")
     return True, f"permanent \u2713 ({backend})"
 
 
@@ -721,6 +727,12 @@ class Screen:
         return any(app in title for app in self.exclude_apps if app)
 
     def _displays(self, w: int, h: int) -> list:
+        if self.backend == "screencapture":
+            # Retina PNGs are physical pixels; input uses points.
+            # Report the logical size so mapping stays 1:1 in points.
+            from . import mac
+            logical_w, logical_h = mac.logical_display_size(w, h)
+            return [(0, 0, logical_w, logical_h)] if logical_w else []
         if self.backend == "mss":
             try:
                 import mss
@@ -737,6 +749,7 @@ class Screen:
               "portal": self._grab_portal, "grim": self._grab_grim,
               "gnome-screenshot": self._grab_gnome, "mss": self._grab_mss,
               "scrot": self._grab_scrot, "import": self._grab_import,
+              "screencapture": self._grab_screencapture,
               }.get(self.backend)
         if fn is None:
             raise CaptureError(f"unknown capture backend {self.backend}")
@@ -771,6 +784,13 @@ class Screen:
             shot = sct.grab(sct.monitors[0])
             return mss.tools.to_png(shot.rgb, shot.size)
 
+    def _grab_screencapture(self) -> bytes:
+        from . import mac
+        try:
+            return mac.capture_png()
+        except mac.MacError as exc:
+            raise CaptureError(str(exc)) from exc
+
     def _grab_mutter(self) -> bytes:
         try:
             return self._mutter.grab()
@@ -798,6 +818,9 @@ class Screen:
 
 def active_app_title() -> str:
     """Best-effort focused app/window title (for --exclude-app masking)."""
+    from . import mac
+    if mac.is_macos():
+        return mac.frontmost_app_name()
     if os.environ.get("DISPLAY"):
         try:
             out = subprocess.run(

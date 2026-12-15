@@ -25,7 +25,7 @@ cat > %{buildroot}%{_bindir}/swoop <<'EOF'
 PYTHONPATH="%{_libdir}/swoop${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m swoop "$@"
 EOF
 chmod 755 %{buildroot}%{_bindir}/swoop
-cp packaging/si.minicode.swoop.desktop \
+cp packaging/app.swoop.Swoop.desktop \
     %{buildroot}%{_datadir}/applications/swoop.desktop
 sed -i 's/^Icon=.*/Icon=swoop/' \
     %{buildroot}%{_datadir}/applications/swoop.desktop

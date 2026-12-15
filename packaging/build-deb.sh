@@ -18,11 +18,14 @@ cat > "$STAGE/usr/bin/swoop" <<'EOF'
 PYTHONPATH="/usr/lib/swoop${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m swoop "$@"
 EOF
 chmod 755 "$STAGE/usr/bin/swoop"
-cp "$ROOT/packaging/si.minicode.swoop.desktop" \
+cp "$ROOT/packaging/app.swoop.Swoop.desktop" \
     "$STAGE/usr/share/applications/swoop.desktop"
 sed -i 's/^Icon=.*/Icon=swoop/' "$STAGE/usr/share/applications/swoop.desktop"
-cp "$ROOT/assets/icon.png" \
-    "$STAGE/usr/share/icons/hicolor/512x512/apps/swoop.png"
+for size in 16 24 32 48 64 128 256 512; do
+    mkdir -p "$STAGE/usr/share/icons/hicolor/${size}x${size}/apps"
+    cp "$ROOT/assets/icons/${size}x${size}/swoop.png" \
+        "$STAGE/usr/share/icons/hicolor/${size}x${size}/apps/swoop.png"
+done
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: swoop
 Version: $VERSION

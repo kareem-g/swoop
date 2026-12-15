@@ -1,13 +1,15 @@
 """Runtime probing: which display server, compositor, capture and input
 backends are actually available on this machine, and why we picked them.
 
-Works across GNOME/KDE/wlroots Wayland sessions and any X11 session;
-headless is a first-class result (CLI/brain/MCP still run).
+Works across GNOME/KDE/wlroots Wayland sessions, any X11 session, and
+macOS (screencapture + the mac input layer in mac.py); headless is a
+first-class result (CLI/brain/MCP still run).
 """
 from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 
 WLROOTS_DESKTOPS = {"sway", "hyprland", "river", "wayfire", "labwc", "niri"}
@@ -15,11 +17,12 @@ WLROOTS_DESKTOPS = {"sway", "hyprland", "river", "wayfire", "labwc", "niri"}
 
 @dataclass
 class Environment:
-    session_type: str = ""       # wayland | x11 | tty | ""
+    session_type: str = ""       # wayland | x11 | macos | tty | ""
     desktop: str = ""            # lowercased XDG_CURRENT_DESKTOP
-    compositor: str = ""         # gnome | kde | wlroots | x11 | unknown
+    compositor: str = ""         # gnome|kde|wlroots|x11|quartz|unknown
     has_display: bool = False
     tools: dict = field(default_factory=dict)   # name -> path or ""
+    platform: str = ""           # sys.platform ("darwin", "linux", ...)
 
     @property
     def is_wayland(self) -> bool:
@@ -29,15 +32,32 @@ class Environment:
     def is_x11(self) -> bool:
         return self.session_type == "x11"
 
+    @property
+    def is_macos(self) -> bool:
+        return self.platform == "darwin"
+
 
 TOOL_NAMES = ("grim", "gnome-screenshot", "scrot", "import", "xdotool",
               "ydotool", "ffmpeg", "arecord", "parecord", "pw-record",
               "secret-tool", "gdbus", "wmctrl", "wlr-randr", "kscreen-doctor",
-              "gst-launch-1.0")
+              "gst-launch-1.0",
+              # macOS
+              "screencapture", "osascript", "open", "cliclick", "sips",
+              "iconutil", "system_profiler", "security")
 
 
-def probe_env(environ: dict | None = None, which=shutil.which) -> Environment:
+def probe_env(environ: dict | None = None, which=shutil.which,
+              platform_name: str | None = None) -> Environment:
     env = os.environ if environ is None else environ
+    platform = sys.platform if platform_name is None else platform_name
+    tools = {name: (which(name) or "") for name in TOOL_NAMES}
+    if platform == "darwin":
+        # A GUI session is assumed; `swoop doctor` probes capture and
+        # Accessibility for real, which is where SSH/no-console-user
+        # setups show up. XDG/DISPLAY (XQuartz) must not reroute this.
+        return Environment(session_type="macos", desktop="macos",
+                           compositor="quartz", has_display=True,
+                           tools=tools, platform=platform)
     session = (env.get("XDG_SESSION_TYPE") or "").lower()
     if not session:
         if env.get("WAYLAND_DISPLAY"):
@@ -65,10 +85,9 @@ def probe_env(environ: dict | None = None, which=shutil.which) -> Environment:
         compositor = "x11"
     else:
         compositor = "unknown"
-    tools = {name: (which(name) or "") for name in TOOL_NAMES}
     return Environment(session_type=session, desktop=desktop,
                        compositor=compositor, has_display=has_display,
-                       tools=tools)
+                       tools=tools, platform=platform)
 
 
 def portal_available(env: Environment, which=shutil.which) -> bool:
@@ -91,9 +110,9 @@ def portal_available(env: Environment, which=shutil.which) -> bool:
 
 @dataclass
 class BackendChoice:
-    capture: str = "none"     # mutter|portal|grim|gnome-screenshot|mss|scrot|import|none
+    capture: str = "none"     # mutter|portal|grim|gnome-screenshot|mss|scrot|import|screencapture|none
     capture_why: str = ""
-    input: str = "none"       # mutter|portal|ydotool|xdotool|none
+    input: str = "none"       # mutter|portal|ydotool|xdotool|mac|none
     input_why: str = ""
     audio: str = "none"       # pipewire|pulse|alsa|none
     shortcut: str = "none"    # portal|x11-grab|in-app
@@ -148,7 +167,8 @@ def mutter_capture_available(env: Environment,
 
 
 CAPTURE_BACKENDS = ("auto", "mutter", "portal", "grim",
-                    "gnome-screenshot", "mss", "scrot", "import")
+                    "gnome-screenshot", "mss", "scrot", "import",
+                    "screencapture")
 
 
 def choose_backends(env: Environment, portal: bool | None = None,
@@ -159,6 +179,8 @@ def choose_backends(env: Environment, portal: bool | None = None,
                     has_layer_shell: bool = False,
                     has_appindicator: bool = False) -> BackendChoice:
     """Pure selection logic (unit-tested with mocked environments)."""
+    if env.is_macos:
+        return _choose_macos(env, capture_pref)
     if portal is None:
         portal = portal_available(env)
     if mutter is None:
@@ -190,6 +212,7 @@ def choose_backends(env: Environment, portal: bool | None = None,
         "mss": bool(env.is_x11 and has_mss),
         "scrot": bool(env.is_x11 and env.tools.get("scrot")),
         "import": bool(env.is_x11 and env.tools.get("import")),
+        "screencapture": False,  # macOS only; handled in _choose_macos
     }
     if not env.has_display:
         choice.capture, choice.capture_why = "none", "no display (headless)"
@@ -262,4 +285,37 @@ def choose_backends(env: Environment, portal: bool | None = None,
     choice.overlay = "layer-shell" if (env.is_wayland and has_layer_shell) \
         else "window"
     choice.tray = "appindicator" if has_appindicator else "none"
+    return choice
+
+
+def _choose_macos(env: Environment, capture_pref: str) -> BackendChoice:
+    """macOS: screencapture for frames, the mac.py input layer for
+    Drive. Background mode has no backend here (no AT-SPI)."""
+    choice = BackendChoice()
+    pref = (capture_pref or "auto").lower()
+    if pref in ("auto", "screencapture") and env.tools.get("screencapture"):
+        choice.capture = "screencapture"
+        choice.capture_why = ("screencapture (main display; needs the "
+                              "Screen Recording permission)")
+    elif pref not in ("auto", "screencapture"):
+        choice.capture = "none"
+        choice.capture_why = (f"capture backend {pref!r} is not "
+                              "available on macOS; use screencapture")
+    else:
+        choice.capture = "none"
+        choice.capture_why = "screencapture tool not found"
+    if env.tools.get("osascript"):
+        route = "cliclick" if env.tools.get("cliclick") else \
+            "Quartz/System Events"
+        choice.input = "mac"
+        choice.input_why = (f"macOS input via {route} "
+                            "(needs the Accessibility permission)")
+    else:
+        choice.input = "none"
+        choice.input_why = "osascript not found"
+    # Voice capture: ffmpeg's avfoundation input, when present.
+    choice.audio = "avfoundation" if env.tools.get("ffmpeg") else "none"
+    choice.shortcut = "in-app"
+    choice.overlay = "window"
+    choice.tray = "none"
     return choice

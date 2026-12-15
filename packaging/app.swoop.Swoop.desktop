@@ -1,10 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Swoop
+GenericName=Voice desktop agent
 Comment=Talk, it clicks.
 Exec=swoop gui
-Icon=si.minicode.swoop
+Icon=swoop
 Terminal=false
 Categories=Utility;Accessibility;
-Keywords=voice;agent;automation;assistant;
+Keywords=voice;agent;automation;assistant;computer-use;
 StartupNotify=true
+StartupWMClass=app.swoop.Swoop

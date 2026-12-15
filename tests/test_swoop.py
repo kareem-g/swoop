@@ -1545,3 +1545,450 @@ class MuseAgentTest(unittest.TestCase):
             agent_status=lambda b, k: "Muse agent reachable")
         self.assertTrue(ok.ok)
         self.assertNotIn("tok-123", ok.text)
+
+
+class ThreadDisplayTests(unittest.TestCase):
+    THREAD = "057db5ab-e043-4a64-87eb-466040968acd"
+
+    def test_custom_thread_in_preset_options(self):
+        from swoop.provider_catalog import preset_options
+        options = preset_options("muse-agent", self.THREAD)
+        self.assertIn(self.THREAD, options)
+        self.assertIn("default", options)
+
+    def test_remembered_model_never_resets_configured_thread(self):
+        from swoop.provider_catalog import remembered_model
+        configured = f"muse-agent:{self.THREAD}"
+        self.assertEqual(
+            remembered_model("muse-agent", {}, configured),
+            self.THREAD)
+        self.assertEqual(
+            remembered_model("ollama", {}, configured),
+            "qwen2.5vl")
+        self.assertEqual(
+            remembered_model("muse-agent",
+                             {"muse-agent": "other"}, configured),
+            "other")
+
+    def test_adopt_external_provider(self):
+        from swoop.config import Settings
+        gui = Settings(provider="muse-agent:default")
+        fresh = Settings(
+            provider=f"muse-agent:{self.THREAD}",
+            provider_base_urls={"muse-agent": "https://x/mcp"})
+        self.assertTrue(gui.adopt_external(
+            fresh, "muse-agent:default"))
+        self.assertEqual(gui.provider,
+                         f"muse-agent:{self.THREAD}")
+        # GUI-side edit wins over disk when user changed the field.
+        gui2 = Settings(provider="muse-agent:default")
+        self.assertFalse(gui2.adopt_external(
+            Settings(provider=f"muse-agent:{self.THREAD}"),
+            "claude-session:sonnet")
+            and gui2.provider != "muse-agent:default")
+
+
+FAKE_MUSE_MCP = '''#!/usr/bin/env python3
+import json, sys, time
+log_path, mode = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "ok")
+if mode == "exit":
+    print("auth failed cookie=hatch_sess=SECRETVALUE", file=sys.stderr)
+    sys.exit(3)
+if mode == "sleep":
+    time.sleep(30)
+log = open(log_path, "a", encoding="utf-8")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n"); sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    log.write(json.dumps(msg) + "\\n"); log.flush()
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "serverInfo": {"name": "fake-muse-mcp"}}})
+    elif method == "tools/call":
+        # Notification + server ping before the real answer: the
+        # client must skip one and reply to the other.
+        send({"jsonrpc": "2.0", "method": "notifications/progress",
+              "params": {}})
+        send({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+        reply = sys.stdin.readline()
+        log.write(reply); log.flush()
+        name = msg["params"]["name"]
+        if name == "muse_status":
+            value = {"identity": "Fake", "sessions": [1]}
+        else:
+            value = {"ok": True, "sent": True,
+                     "reply": {"text": "delegated ok"}}
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "content": [{"type": "text", "text": json.dumps(value)}]}})
+'''
+
+
+class MuseStdioTest(unittest.TestCase):
+    """Local stdio transport against a fake muse-mcp subprocess."""
+
+    def _fake(self, mode="ok"):
+        tmp = tempfile.mkdtemp(prefix="swoop-fake-muse-")
+        script = Path(tmp) / "muse-mcp"
+        script.write_text(FAKE_MUSE_MCP, encoding="utf-8")
+        script.chmod(0o755)
+        log = Path(tmp) / "log.jsonl"
+        return f"stdio:{script} {log} {mode}", log
+
+    def test_stdio_command_parsing(self):
+        self.assertEqual(providers.stdio_command("stdio"),
+                         ["muse-mcp"])
+        self.assertEqual(providers.stdio_command("stdio:"),
+                         ["muse-mcp"])
+        self.assertEqual(
+            providers.stdio_command("stdio:/opt/venv/bin/muse-mcp"),
+            ["/opt/venv/bin/muse-mcp"])
+        self.assertEqual(
+            providers.stdio_command('stdio:"/path with space/m" --x'),
+            ["/path with space/m", "--x"])
+        self.assertTrue(providers.is_stdio_endpoint("stdio"))
+        self.assertTrue(providers.is_stdio_endpoint("stdio:/x"))
+        self.assertFalse(providers.is_stdio_endpoint(
+            "https://example.invalid/mcp"))
+        with self.assertRaises(providers.ProviderError):
+            providers.stdio_command('stdio:"unclosed')
+
+    def test_stdio_roundtrip_no_token(self):
+        endpoint, log = self._fake()
+        client = providers.MuseAgentClient(endpoint, "tok-secret")
+        self.assertEqual(client.token, "")   # never passed locally
+        try:
+            value = client.call_tool("muse_status")
+            self.assertEqual(value["identity"], "Fake")
+            value = client.call_tool(
+                "muse_send", {"message": "hi", "thread": "t1"})
+            self.assertEqual(value["reply"]["text"], "delegated ok")
+        finally:
+            client.close()
+        seen = [json.loads(line) for line in
+                log.read_text(encoding="utf-8").splitlines() if line]
+        methods = [m.get("method") for m in seen]
+        self.assertEqual(methods[:2],
+                         ["initialize", "notifications/initialized"])
+        self.assertEqual(methods.count("tools/call"), 2)
+        # Client answered both server pings.
+        ping_replies = [m for m in seen if m.get("id") == 99]
+        self.assertEqual(len(ping_replies), 2)
+        self.assertNotIn("tok-secret", log.read_text(encoding="utf-8"))
+
+    def test_stdio_status_and_delegate(self):
+        endpoint, log = self._fake()
+        summary = providers.muse_agent_status(endpoint, "tok-secret")
+        self.assertIn("reachable", summary)
+        self.assertIn("Fake", summary)
+        old = {k: os.environ.get(k) for k in
+               ("SWOOP_MUSE_AGENT_BASE_URL", "SWOOP_MUSE_AGENT_WAIT")}
+        os.environ["SWOOP_MUSE_AGENT_BASE_URL"] = endpoint
+        os.environ["SWOOP_MUSE_AGENT_WAIT"] = "5"
+        try:
+            provider = providers.Provider(
+                providers.ProviderSpec.parse("muse-agent:my-thread"))
+            self.assertEqual(provider.key, "")  # no token lookup
+            reply = provider.delegate("open notes", mode="background")
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertIn("delegated ok", reply)
+        calls = [json.loads(line) for line in
+                 log.read_text(encoding="utf-8").splitlines()
+                 if '"tools/call"' in line]
+        send_args = calls[-1]["params"]["arguments"]
+        self.assertEqual(send_args["thread"], "my-thread")
+        self.assertIn("open notes", send_args["message"])
+
+    def test_stdio_missing_command_plain(self):
+        client = providers.MuseAgentClient(
+            "stdio:/nonexistent-dir/muse-mcp")
+        with self.assertRaises(providers.ProviderError) as ctx:
+            client.call_tool("muse_status")
+        self.assertIn("setup-muse", str(ctx.exception))
+
+    def test_stdio_server_exit_scrubbed(self):
+        endpoint, _log = self._fake(mode="exit")
+        client = providers.MuseAgentClient(endpoint, timeout=10)
+        with self.assertRaises(providers.ProviderError) as ctx:
+            client.call_tool("muse_status")
+        self.assertNotIn("SECRETVALUE", str(ctx.exception))
+        self.assertIn("muse-mcp", str(ctx.exception))
+
+    def test_stdio_timeout_kills_server(self):
+        endpoint, _log = self._fake(mode="sleep")
+        client = providers.MuseAgentClient(endpoint, timeout=0.5)
+        with self.assertRaises(providers.ProviderError) as ctx:
+            client.call_tool("muse_status")
+        self.assertIn("did not answer in time", str(ctx.exception))
+        self.assertIsNone(client._proc)
+
+
+class MuseSetupTest(unittest.TestCase):
+    """setup_muse_agent with mocked subprocess/install steps."""
+
+    def setUp(self):
+        from swoop.config import Settings
+        self.Settings = Settings
+        self.tmp = tempfile.mkdtemp(prefix="swoop-muse-setup-")
+        self.install_dir = Path(self.tmp) / "share" / "muse-mcp"
+        self.exe = self.install_dir / "bin" / "muse-mcp"
+        self._env_old = {k: os.environ.get(k) for k in
+                         ("XDG_CONFIG_HOME",
+                          "SWOOP_MUSE_AGENT_BASE_URL")}
+        os.environ["XDG_CONFIG_HOME"] = str(Path(self.tmp) / "config")
+        os.environ.pop("SWOOP_MUSE_AGENT_BASE_URL", None)
+        self.addCleanup(self._restore_env)
+        self.calls = []
+        self.doctor = (0, "authenticated ok")
+        self.install_rc = 0
+        self.npm_rc = 0
+        self.status_calls = []
+
+    def _restore_env(self):
+        for key, value in self._env_old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _which(self, present):
+        return lambda name: (f"/usr/bin/{name}"
+                             if name in present else None)
+
+    def _runner(self, argv, capture_output=True, text=True,
+                timeout=None):
+        import subprocess as sp
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        self.assertIsNotNone(timeout)   # every subprocess bounded
+        joined = " ".join(argv)
+        if argv[-1:] == ["doctor"]:
+            return sp.CompletedProcess(argv, self.doctor[0],
+                                       self.doctor[1], "")
+        if "npm" in argv[0]:
+            return sp.CompletedProcess(argv, self.npm_rc, "", "")
+        # venv creation: uv venv <dir> | python -m venv <dir>
+        if "venv" in argv:
+            bindir = Path(argv[-1]) / "bin"
+            bindir.mkdir(parents=True, exist_ok=True)
+            for name in ("python", "pip"):
+                path = bindir / name
+                path.write_text("#!/bin/sh\n", encoding="utf-8")
+                path.chmod(0o755)
+            return sp.CompletedProcess(argv, 0, "", "")
+        if "install" in argv:   # uv pip / pip install git+...
+            if self.install_rc == 0:
+                self.exe.parent.mkdir(parents=True, exist_ok=True)
+                self.exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                self.exe.chmod(0o755)
+            return sp.CompletedProcess(
+                argv, self.install_rc, "",
+                "pip boom cookie=hatch_sess=SECRETVALUE"
+                if self.install_rc else "")
+        raise AssertionError(f"unexpected argv: {joined}")
+
+    def _status(self, endpoint, token):
+        self.status_calls.append((endpoint, token))
+        return "Muse agent reachable (Fake)"
+
+    def _setup(self, present=("uv", "git", "agent-browser"),
+               settings=None, **kwargs):
+        from swoop.muse_setup import setup_muse_agent
+        progress = []
+        result = setup_muse_agent(
+            progress.append, install_dir=self.install_dir,
+            settings=settings if settings is not None
+            else self.Settings(),
+            runner=self._runner, which=self._which(set(present)),
+            status_fn=self._status, **kwargs)
+        self.assertEqual(progress, result.steps)
+        return result
+
+    def _preinstall(self):
+        self.exe.parent.mkdir(parents=True, exist_ok=True)
+        self.exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.exe.chmod(0o755)
+
+    def test_fresh_install_uv_preserves_thread(self):
+        settings = self.Settings(provider="muse-agent:my-thread")
+        result = self._setup(settings=settings)
+        self.assertTrue(result.ok, result.message)
+        self.assertFalse(result.needs_auth)
+        self.assertEqual(result.provider, "muse-agent:my-thread")
+        self.assertEqual(result.endpoint, f"stdio:{self.exe}")
+        self.assertEqual(settings.provider, "muse-agent:my-thread")
+        self.assertEqual(
+            settings.provider_base_urls["muse-agent"],
+            f"stdio:{self.exe}")
+        saved = json.loads((Path(self.tmp) / "config" / "swoop"
+                            / "config.json").read_text(
+                                encoding="utf-8"))
+        self.assertEqual(saved["provider"], "muse-agent:my-thread")
+        self.assertEqual(saved["provider_base_urls"]["muse-agent"],
+                         f"stdio:{self.exe}")
+        joined = [" ".join(c) for c in self.calls]
+        self.assertTrue(any("uv venv" in c for c in joined))
+        self.assertTrue(any(
+            "uv pip install" in c and
+            "git+https://github.com/kleprevost/muse-mcp.git" in c
+            for c in joined))
+        self.assertTrue(any(c.endswith("doctor") for c in joined))
+        self.assertFalse(any("npm" in c for c in joined))
+        self.assertEqual(self.status_calls,
+                         [(f"stdio:{self.exe}", "")])
+
+    def test_fresh_install_venv_pip_default_thread(self):
+        result = self._setup(present=("git", "agent-browser"))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.provider, "muse-agent:default")
+        joined = [" ".join(c) for c in self.calls]
+        self.assertTrue(any("-m venv" in c for c in joined))
+        self.assertTrue(any("-m pip install" in c for c in joined))
+
+    def test_already_installed_skips_install(self):
+        self._preinstall()
+        result = self._setup()
+        self.assertTrue(result.ok, result.message)
+        joined = [" ".join(c) for c in self.calls]
+        self.assertFalse(any("install" in c for c in joined))
+        self.assertTrue(any("already installed" in s
+                            for s in result.steps))
+
+    def test_needs_auth_exact_steps_no_config(self):
+        self._preinstall()
+        self.doctor = (1, "not authenticated "
+                          "cookie=hatch_sess=SECRETVALUE")
+        settings = self.Settings(provider="demo:scripted")
+        result = self._setup(settings=settings)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.needs_auth)
+        self.assertEqual(settings.provider, "demo:scripted")
+        self.assertNotIn("muse-agent",
+                         settings.provider_base_urls)
+        self.assertFalse((Path(self.tmp) / "config" / "swoop"
+                          / "config.json").exists())
+        steps = "\n".join(result.next_steps)
+        self.assertIn("https://muse.ai", steps)
+        self.assertIn("Chrome", steps)
+        self.assertIn(f"{self.exe} auth export", steps)
+        self.assertIn("setup-muse", steps)
+        self.assertIn("agent-browser is already installed", steps)
+        blob = steps + result.message + "\n".join(result.steps)
+        self.assertNotIn("SECRETVALUE", blob)
+        self.assertEqual(self.status_calls, [])
+
+    def test_needs_auth_installs_agent_browser_via_npm(self):
+        self._preinstall()
+        self.doctor = (1, "authentication required")
+        result = self._setup(present=("git", "npm"))
+        self.assertTrue(result.needs_auth)
+        joined = [" ".join(c) for c in self.calls]
+        self.assertTrue(any("npm i -g agent-browser" in c
+                            for c in joined))
+        self.assertIn("just installed",
+                      "\n".join(result.next_steps))
+
+    def test_needs_auth_no_npm(self):
+        self._preinstall()
+        self.doctor = (1, "not logged in")
+        result = self._setup(present=("git",))
+        self.assertTrue(result.needs_auth)
+        self.assertIn("Install Node.js/npm",
+                      "\n".join(result.next_steps))
+        self.assertFalse(any("npm" in " ".join(c)
+                             for c in self.calls))
+
+    def test_install_failure_plain_and_scrubbed(self):
+        self.install_rc = 1
+        settings = self.Settings()
+        result = self._setup(present=("git", "agent-browser"),
+                             settings=settings)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.needs_auth)
+        self.assertIn("installing muse-mcp failed", result.message)
+        self.assertNotIn("SECRETVALUE", result.message)
+        self.assertEqual(settings.provider, "demo:scripted")
+
+    def test_missing_git_fails_early(self):
+        result = self._setup(present=("agent-browser",))
+        self.assertFalse(result.ok)
+        self.assertIn("git is needed", result.message)
+        self.assertEqual(self.calls, [])
+
+    def test_link_test_auth_failure_needs_auth(self):
+        self._preinstall()
+
+        def bad_status(endpoint, token):
+            raise providers.ProviderError(
+                "Muse agent tool failed: not authenticated")
+        from swoop.muse_setup import setup_muse_agent
+        settings = self.Settings(provider="muse-agent:keep-me")
+        result = setup_muse_agent(
+            install_dir=self.install_dir, settings=settings,
+            runner=self._runner,
+            which=self._which({"git", "agent-browser"}),
+            status_fn=bad_status)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.needs_auth)
+        # Config was written, so re-running after export finishes.
+        self.assertEqual(settings.provider, "muse-agent:keep-me")
+        self.assertEqual(result.endpoint, f"stdio:{self.exe}")
+        self.assertIn("auth export",
+                      "\n".join(result.next_steps))
+
+    def test_preserved_thread_rules(self):
+        from swoop.muse_setup import preserved_thread
+        self.assertEqual(preserved_thread(
+            self.Settings(provider="muse-agent:abc")), "abc")
+        self.assertEqual(preserved_thread(
+            self.Settings(provider="openai:gpt-5-mini")), "default")
+        self.assertEqual(preserved_thread(
+            self.Settings(provider="muse-agent:abc"), "xyz"), "xyz")
+
+    def test_catalog_stdio_needs_no_token(self):
+        from swoop.provider_catalog import check_provider
+        seen = []
+
+        def agent_status(base, key):
+            seen.append((base, key))
+            return "Muse agent reachable"
+        result = check_provider(
+            "muse-agent", key="tok-secret",
+            base_url="stdio:/opt/venv/bin/muse-mcp",
+            agent_status=agent_status)
+        self.assertTrue(result.ok)
+        # Token dropped for stdio, never forwarded.
+        self.assertEqual(seen, [("stdio:/opt/venv/bin/muse-mcp", "")])
+        # Default endpoint is local stdio, not anyone's server.
+        self.assertEqual(providers.DEFAULT_BASE["muse-agent"],
+                         "stdio")
+
+    def test_cli_setup_muse(self):
+        from swoop import cli, muse_setup
+        args = cli.build_parser().parse_args(
+            ["setup-muse", "--thread", "abc", "--update"])
+        self.assertEqual((args.thread, args.update), ("abc", True))
+        original = muse_setup.setup_muse_agent
+        try:
+            muse_setup.setup_muse_agent = lambda **kw: \
+                muse_setup.SetupResult(
+                    ok=True, message="ready",
+                    provider="muse-agent:abc",
+                    endpoint="stdio:/x/muse-mcp")
+            self.assertEqual(cli.cmd_setup_muse(args), 0)
+            muse_setup.setup_muse_agent = lambda **kw: \
+                muse_setup.SetupResult(
+                    ok=False, needs_auth=True, message="login",
+                    next_steps=["step one"])
+            self.assertEqual(cli.cmd_setup_muse(args), 1)
+        finally:
+            muse_setup.setup_muse_agent = original

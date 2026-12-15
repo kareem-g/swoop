@@ -1,7 +1,9 @@
 """`swoop doctor`: what works here, what is missing, exact fix commands.
 
-Distro-agnostic: hints use the detected package manager. Nothing here
-installs anything or needs elevated rights.
+Distro-agnostic on Linux: hints use the detected package manager. On
+macOS it probes Screen Recording / Accessibility for real and prints
+the exact System Settings paths. Nothing here installs anything or
+needs elevated rights.
 """
 from __future__ import annotations
 
@@ -10,7 +12,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 
-from . import __version__
+from . import __version__, mac
 from .backends import choose_backends, portal_available, probe_env
 from .config import Settings, key_source
 from .distro import detect_distro, has_systemd_user
@@ -36,6 +38,8 @@ def _gi_version(namespace: str, version: str) -> bool:
 
 
 def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
+    if mac.is_macos():
+        return _run_checks_mac(probe_claude)
     distro = detect_distro()
     env = probe_env()
     portal = portal_available(env)
@@ -144,12 +148,23 @@ def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
         "no evdev/pynput path; the GUI provides Esc-Esc, and CLI --live "
         "refuses to start without it (pip install evdev in the venv, "
         "with /dev/input readable, to enable)")
+    checks.extend(_common_checks(settings, probe_claude))
+    info = {"distro": distro, "env": env, "choice": choice,
+            "portal": portal, "gtk4": gtk4, "adw": adw, "gtk3": gtk3,
+            "atspi": atspi_ok, "settings": settings}
+    return checks, info
+
+
+def _common_checks(settings, probe_claude: bool) -> list[Check]:
+    """Provider / session / delegation / Drive checks, all platforms."""
+    checks: list[Check] = []
     try:
         spec = ProviderSpec.parse(settings.provider)
-        add("provider", True,
-            f"{spec} — key: {key_source(spec.vendor)}")
+        checks.append(Check(
+            "provider", True,
+            f"{spec} — key: {key_source(spec.vendor, settings.provider_base_urls.get(spec.vendor, ''))}"))
     except Exception as exc:
-        add("provider", False, str(exc))
+        checks.append(Check("provider", False, str(exc)))
     from .providers import claude_session_status
     session = claude_session_status(probe=probe_claude)
     checks.append(Check(
@@ -162,33 +177,126 @@ def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
         "the model to claude-session:sonnet — no API key needed"))
     # Muse (agent) delegation: endpoint + token presence only --
     # doctor never prints the token and does not call the agent.
+    # Local stdio needs no token (muse-mcp owns its login).
     try:
         from .config import get_key
         from .provider_catalog import default_base_url
+        from .providers import is_stdio_endpoint, stdio_command
         endpoint = default_base_url("muse-agent",
                                     settings.provider_base_urls)
-        has_token = bool(get_key("muse-agent"))
-        checks.append(Check(
-            "muse agent", bool(endpoint and has_token),
-            f"endpoint: {endpoint or 'not set'}; bearer token: "
-            + ("present" if has_token else "missing")
-            + " (optional: only needed for muse-agent delegation)",
-            "" if has_token else
-            "save the muse-mcp bearer token in the Providers tab "
-            "(keyring) or set SWOOP_MUSE_AGENT_TOKEN"))
+        if is_stdio_endpoint(endpoint):
+            argv = stdio_command(endpoint)
+            found = bool(shutil.which(argv[0])
+                         or os.access(argv[0], os.X_OK))
+            checks.append(Check(
+                "muse agent", found,
+                f"endpoint: {endpoint} (local, no token needed); "
+                f"muse-mcp command: "
+                + ("found" if found else "not found")
+                + " (optional: only needed for muse-agent "
+                  "delegation)",
+                "" if found else
+                "run `swoop setup-muse` to install muse-mcp "
+                "locally and check your Muse login"))
+        else:
+            has_token = bool(get_key("muse-agent"))
+            checks.append(Check(
+                "muse agent", bool(endpoint and has_token),
+                f"endpoint: {endpoint or 'not set'}; bearer token: "
+                + ("present" if has_token else "missing")
+                + " (optional: only needed for muse-agent "
+                  "delegation)",
+                "" if has_token else
+                "save the muse-mcp bearer token in the Providers "
+                "tab (keyring), set SWOOP_MUSE_AGENT_TOKEN, or "
+                "run `swoop setup-muse` for a local stdio setup "
+                "(no token)"))
     except Exception as exc:
         checks.append(Check("muse agent", False, str(exc)))
-    add("init", True,
-        "systemd user session present (optional unit available)"
-        if has_systemd_user() else
-        "no systemd user session; autostart .desktop fallback is used")
-    add("drive opt-in", True,
+    if not mac.is_macos():
+        checks.append(Check(
+            "init", True,
+            "systemd user session present (optional unit available)"
+            if has_systemd_user() else
+            "no systemd user session; autostart .desktop fallback "
+            "is used"))
+    checks.append(Check(
+        "drive opt-in", True,
         "Drive allowed in settings" if settings.allow_drive else
         "Drive is OFF in settings (default); enable it there before "
-        "real pointer/keyboard control")
-    info = {"distro": distro, "env": env, "choice": choice,
-            "portal": portal, "gtk4": gtk4, "adw": adw, "gtk3": gtk3,
-            "atspi": atspi_ok, "settings": settings}
+        "real pointer/keyboard control"))
+    return checks
+
+
+def _run_checks_mac(probe_claude: bool) -> tuple[list[Check], dict]:
+    import platform as _platform
+
+    from .distro import Distro
+
+    settings = Settings.load()
+    env = probe_env()
+    choice = choose_backends(env, capture_pref=settings.capture_backend)
+    checks: list[Check] = []
+
+    def add(name, ok, detail, fix=""):
+        checks.append(Check(name, ok, detail, "" if ok else fix))
+
+    add("python", sys.version_info >= (3, 11),
+        f"Python {sys.version.split()[0]} (need 3.11+)",
+        "install Python 3.11+ (python.org or `brew install python`)")
+    add("platform", True,
+        f"macOS {_platform.mac_ver()[0] or '?'} "
+        f"({_platform.machine() or 'unknown arch'})")
+    add("session", True, "macos, compositor: quartz (main display)")
+    add("capture", choice.capture != "none",
+        f"backend: {choice.capture} ({choice.capture_why})",
+        "set capture_backend to screencapture in settings"
+        if choice.capture == "none" else "")
+    for name, ok, detail, fix in mac.doctor_checks():
+        add(name, ok, detail, fix)
+    try:
+        import tkinter  # noqa: F401
+        tk_ok = True
+    except Exception:
+        tk_ok = False
+    add("gui tkinter", tk_ok,
+        "Tkinter available (`swoop gui` opens the mac window)"
+        if tk_ok else "Tkinter missing; CLI still works",
+        "use a Python build with Tk (python.org installer, or "
+        "`brew install python-tk`)")
+    add("audio capture", choice.audio != "none",
+        "backend: avfoundation (ffmpeg; needs the Microphone "
+        "permission for the launching app)"
+        if choice.audio != "none" else
+        "no ffmpeg found; voice recording is off (typing still works)",
+        "brew install ffmpeg")
+    from .voice import stt_route
+    route = stt_route()
+    add("transcription", route != "none",
+        f"route: {route}" if route != "none" else
+        "set OPENAI_API_KEY, or SWOOP_WHISPER_MODEL + whisper.cpp, or "
+        "pip install faster-whisper in the venv")
+    add("keychain", bool(shutil.which("security")),
+        "login Keychain readable via `security` (service "
+        "swoop-<vendor>, account swoop; environment variables win)"
+        if shutil.which("security") else
+        "no `security` tool; keys come from environment variables only")
+    try:
+        from .safety import EscListener, StopControl
+        method = EscListener(StopControl()).probe()
+    except Exception:
+        method = ""
+    add("esc-esc stop (CLI live)", bool(method),
+        f"global Esc watcher via {method}" if method else
+        "no pynput path; the GUI provides Esc-Esc + Stop, and CLI "
+        "--live refuses to start without it (`pip install pynput` "
+        "in the venv, plus Accessibility/Input Monitoring, to enable)")
+    checks.extend(_common_checks(settings, probe_claude))
+    info = {"distro": Distro(id="macos", name="macOS", family="macos",
+                             manager="brew"),
+            "env": env, "choice": choice, "portal": False,
+            "gtk4": False, "adw": False, "gtk3": False,
+            "atspi": False, "settings": settings, "mac": True}
     return checks, info
 
 

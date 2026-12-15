@@ -6,8 +6,9 @@ Modes:
              never moves. Pointer commands are refused (with a clear
              message) unless an element equivalent exists.
   drive      real pointer/keyboard via portal RemoteDesktop, ydotool,
-             or xdotool. Separate opt-in; user input = takeover (the
-             agent loop watches for it and pauses).
+             xdotool, or the macOS layer (mac.py). Separate opt-in;
+             user input = takeover (the agent loop watches for it
+             and pauses). Background has no macOS equivalent.
 
 Coordinates arrive in screenshot pixels and are mapped to screen points
 via the frame->display scale.
@@ -81,7 +82,7 @@ class ExecResult:
 @dataclass
 class Executor:
     mode: str = "dry-run"
-    backend: str = "none"       # mutter|portal|ydotool|xdotool|none
+    backend: str = "none"       # mutter|portal|ydotool|xdotool|mac|none
     target_app: str = ""
     frame_size: tuple = (1280, 720)
     display_size: tuple = (1280, 720)
@@ -200,6 +201,9 @@ class Executor:
         XDG_DATA_DIRS in SSH/non-desktop sessions, which is how
         open "Chromium" used to miss "Chromium Web Browser".
         """
+        from . import mac
+        if mac.is_macos():
+            return mac.launch_app(name)
         entry = find_desktop_app(name)
         if entry is not None:
             return launch_desktop_entry(entry)
@@ -240,6 +244,9 @@ class Executor:
         return None
 
     def _execute_background(self, cmd: Command) -> ExecResult:
+        from . import mac
+        if mac.is_macos():
+            return ExecResult(False, mac.BACKGROUND_UNAVAILABLE)
         from . import atspi
         if cmd.verb in ("press_elem", "focus_elem", "type_elem"):
             el = self._element(int(cmd.args[0]))
@@ -307,6 +314,10 @@ class Executor:
         if verb == "drag":
             x1, y1 = self.map_point(cmd.args[0], cmd.args[1])
             x2, y2 = self.map_point(cmd.args[2], cmd.args[3])
+            if self.backend == "mac":
+                self._mac().drag(x1, y1, x2, y2)
+                self.last_point = (x2, y2)
+                return f"dragged {x1},{y1} -> {x2},{y2}"
             self._move(x1, y1)
             self._mouse_button("left", down=True)
             self._held_mouse = True
@@ -349,6 +360,10 @@ class Executor:
             return f"released {cmd.args[0]}"
         raise RuntimeError(f"unsupported verb {verb}")
 
+    def _mac(self):
+        from . import mac
+        return mac.mac_input()
+
     def _remote(self):
         return mutter_input() if self.backend == "mutter" \
             else portal_input()
@@ -370,10 +385,18 @@ class Executor:
                        "-x", str(x), "-y", str(y)])
         elif self.backend in ("portal", "mutter"):
             self._remote().move(x, y)
+        elif self.backend == "mac":
+            self._mac().move(x, y)
         else:
             raise RuntimeError("no input backend")
 
     def _click(self, x: int, y: int, button: str, count: int) -> None:
+        if self.backend == "mac":
+            # Native click: cliclick/Quartz/System Events each move
+            # and click in one step (double-click state included).
+            self.last_point = (x, y)
+            self._mac().click(x, y, button, count)
+            return
         self._move(x, y)
         time.sleep(0.05)
         for _ in range(count):
@@ -391,6 +414,10 @@ class Executor:
             self._run(["ydotool", "key", f"{code}:{1 if down else 0}"])
         elif self.backend in ("portal", "mutter"):
             self._remote().button(button, down)
+        elif self.backend == "mac":
+            if self.last_point is not None:
+                self._mac().last_point = self.last_point
+            self._mac().mouse_button(button, down)
 
     def _scroll(self, dx: int, dy: int) -> None:
         if self.backend == "xdotool":
@@ -407,6 +434,8 @@ class Executor:
                        "-x", str(dx), "-y", str(dy)])
         elif self.backend in ("portal", "mutter"):
             self._remote().scroll(dx, dy)
+        elif self.backend == "mac":
+            self._mac().scroll(dx, dy)
 
     def _type_text(self, text: str) -> None:
         if self.backend == "xdotool":
@@ -415,6 +444,8 @@ class Executor:
             self._run(["ydotool", "type", "--key-delay", "12", "--", text])
         elif self.backend in ("portal", "mutter"):
             self._remote().type_text(text)
+        elif self.backend == "mac":
+            self._mac().type_text(text)
 
     def _press(self, key: str) -> None:
         if self.backend == "xdotool":
@@ -428,6 +459,8 @@ class Executor:
             self._run(["ydotool", "key", *seq])
         elif self.backend in ("portal", "mutter"):
             self._remote().press(key)
+        elif self.backend == "mac":
+            self._mac().press(key)
 
     def _key_event(self, key: str, down: bool) -> None:
         if self.backend == "xdotool":
@@ -440,10 +473,15 @@ class Executor:
             self._run(["ydotool", "key", f"{code}:{1 if down else 0}"])
         elif self.backend in ("portal", "mutter"):
             self._remote().key_event(key, down)
+        elif self.backend == "mac":
+            self._mac().key_event(key, down)
 
 
 def pointer_position(backend: str) -> tuple[int, int] | None:
-    """Current pointer location where readable (X11); None elsewhere."""
+    """Current pointer location where readable (X11, macOS+Quartz)."""
+    if backend == "mac":
+        from . import mac
+        return mac.mac_input().pointer_position()
     if backend == "xdotool":
         try:
             out = subprocess.run(["xdotool", "getmouselocation", "--shell"],

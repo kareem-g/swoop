@@ -32,10 +32,11 @@ import time
 from .backends import choose_backends, probe_env
 from .brain import DEFAULT_PORT, brain_alive, decode_frame
 from .config import Settings, get_key, store_key
+from .config import key_source
 from .provider_catalog import (CATALOG, check_provider,
                                default_base_url, info_for,
-                               provider_config_string,
-                               split_config_string)
+                               preset_options, provider_config_string,
+                               remembered_model, split_config_string)
 from .safety import StopControl
 
 STATES = ("idle", "listening", "thinking", "working", "paused",
@@ -329,6 +330,9 @@ def _main_gtk4() -> int:
                 lambda msg: GLib.idle_add(self._on_brain, msg))
             self._recorder = None
             self._confirm_timer = None
+            self._refreshing = False
+            self._model_by_vendor = {}
+            self._config_mtime = Settings.mtime()
 
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             box.set_margin_top(16)
@@ -370,6 +374,8 @@ def _main_gtk4() -> int:
             notebook.append_page(settings_page,
                                  Gtk.Label(label="Settings"))
             self.notebook = notebook
+            notebook.connect("switch-page",
+                             lambda *_: self._reload_config())
 
             # Thinking panel, inside the app: state, target, the
             # streamed command lines, and inline confirmation.
@@ -479,6 +485,7 @@ def _main_gtk4() -> int:
             self.model_label = Gtk.Label(label="Model", xalign=0)
             providers_page.append(self.model_label)
             self.model_entry = Gtk.Entry(text=_model)
+            self.model_entry.set_name("swoop-model-entry")
             providers_page.append(self.model_entry)
 
             self.key_label = Gtk.Label(
@@ -498,7 +505,16 @@ def _main_gtk4() -> int:
             self.base_label = Gtk.Label(label="Base URL", xalign=0)
             providers_page.append(self.base_label)
             self.base_entry = Gtk.Entry()
+            self.base_entry.set_name("swoop-base-entry")
             providers_page.append(self.base_entry)
+            # --- muse local setup (delimited; see muse_setup.py) ---
+            self.muse_setup_button = Gtk.Button(
+                label="Set up Muse agent locally")
+            self.muse_setup_button.set_name("swoop-muse-setup")
+            self.muse_setup_button.connect(
+                "clicked", lambda *_: self._setup_muse_local())
+            providers_page.append(self.muse_setup_button)
+            # --- end muse local setup ---
 
             link_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                                spacing=8)
@@ -519,6 +535,7 @@ def _main_gtk4() -> int:
             providers_page.append(Gtk.Label(
                 label="Active provider (vendor:model)", xalign=0))
             self.provider = Gtk.Entry(text=settings.provider)
+            self.provider.set_name("swoop-active-provider")
             providers_page.append(self.provider)
             providers_page.append(Gtk.Label(
                 label="Decider (optional, blank = same provider)",
@@ -596,6 +613,8 @@ def _main_gtk4() -> int:
             keys.connect("key-released", self._key_released)
             self.add_controller(keys)
             self.connect("close-request", self._on_close)
+            self.connect("notify::is-active",
+                         lambda *_: self._reload_config())
 
             if self.client.connect():
                 self._set_status("idle — brain connected")
@@ -627,7 +646,29 @@ def _main_gtk4() -> int:
             return ["dry-run", "background", "drive"][
                 self.mode.get_selected()]
 
+        def _reload_config(self) -> None:
+            """Pick up config.json edits made outside the GUI
+            (e.g. a muse-agent thread set by hand) instead of
+            showing stale fields and overwriting them on save."""
+            if Settings.mtime() <= self._config_mtime:
+                return
+            fresh = Settings.load()
+            if self.settings.adopt_external(
+                    fresh, self.provider.get_text()):
+                self.provider.set_text(self.settings.provider)
+                self.decider_entry.set_text(self.settings.decider)
+                vendor, _model = split_config_string(
+                    self.settings.provider)
+                self._selected_vendor = vendor
+                self._model_by_vendor.pop(vendor, None)
+                self.model_entry.set_text(_model)
+                self._refresh_providers()
+                self._append_log(
+                    f"config reloaded: {self.settings.provider}")
+            self._config_mtime = Settings.mtime()
+
         def _save_settings(self) -> None:
+            self._reload_config()
             self.settings.mode = self._mode_value()
             self.settings.provider = self.provider.get_text().strip()
             self.settings.decider = self.decider_entry.get_text().strip()
@@ -644,6 +685,7 @@ def _main_gtk4() -> int:
             self.settings.accent = self.accent.get_text().strip() \
                 or self.settings.accent
             self.settings.save()
+            self._config_mtime = Settings.mtime()
             self._append_log("settings saved")
 
         def _save_key(self) -> None:
@@ -676,13 +718,24 @@ def _main_gtk4() -> int:
             row, _label = self._provider_rows[self._selected_vendor]
             self.provider_list.select_row(row)
             info = info_for(self._selected_vendor)
-            self.model_preset.set_model(Gtk.StringList.new(
-                list(info.models)))
-            model = self.model_entry.get_text().strip()
-            if model not in info.models:
-                model = info.models[0]
+            model = remembered_model(
+                self._selected_vendor, self._model_by_vendor,
+                self.settings.provider) \
+                if not self.model_entry.get_text().strip() else \
+                self.model_entry.get_text().strip()
+            # A configured custom model/thread (not a preset) is
+            # shown as-is and added to the preset list; it must
+            # never be reset to the first preset.
+            options = preset_options(self._selected_vendor, model)
+            self._refreshing = True
+            try:
+                self.model_preset.set_model(
+                    Gtk.StringList.new(list(options)))
                 self.model_entry.set_text(model)
-            self.model_preset.set_selected(info.models.index(model))
+                self.model_preset.set_selected(
+                    options.index(model))
+            finally:
+                self._refreshing = False
             # Field names follow the provider kind: for Muse
             # (agent) the "model" is a thread alias/id, the "key"
             # is the MCP bearer token, the base URL is the endpoint.
@@ -706,7 +759,8 @@ def _main_gtk4() -> int:
             self.key_note.set_text(
                 "Whole-task delegation: the Muse agent controls "
                 "this machine with its own tools. Dry-run cannot "
-                "preview it and sends nothing."
+                "preview it and sends nothing. Token: "
+                + key_source(info.vendor, self.base_entry.get_text().strip()) + "."
                 if info.kind == "agent" else
                 "" if show_key else
                 "No API key for this provider: " + (
@@ -716,6 +770,9 @@ def _main_gtk4() -> int:
                     "it runs offline."))
             self.base_label.set_visible(info.base_url_field)
             self.base_entry.set_visible(info.base_url_field)
+            # muse local setup: only for the Muse (agent) provider
+            self.muse_setup_button.set_visible(
+                info.vendor == "muse-agent")
             if info.base_url_field:
                 self.base_entry.set_text(default_base_url(
                     info.vendor, self.settings.provider_base_urls))
@@ -729,18 +786,29 @@ def _main_gtk4() -> int:
                     self._provider_rows.items():
                 if candidate is row:
                     if vendor != self._selected_vendor:
+                        current = self.model_entry.get_text().strip()
+                        if current:
+                            self._model_by_vendor[
+                                self._selected_vendor] = current
                         self._selected_vendor = vendor
-                        self.model_entry.set_text(
-                            info_for(vendor).models[0])
+                        self.model_entry.set_text(remembered_model(
+                            vendor, self._model_by_vendor,
+                            self.settings.provider))
                         self.link_result.set_text("")
                         self._refresh_providers()
                     return
 
         def _model_preset_changed(self, dropdown, _param) -> None:
-            info = info_for(self._selected_vendor)
+            if self._refreshing:
+                return
+            options = preset_options(
+                self._selected_vendor,
+                self.model_entry.get_text().strip())
             idx = dropdown.get_selected()
-            if 0 <= idx < len(info.models):
-                self.model_entry.set_text(info.models[idx])
+            if 0 <= idx < len(options):
+                self.model_entry.set_text(options[idx])
+                self._model_by_vendor[self._selected_vendor] = \
+                    options[idx]
 
         def _link_provider(self) -> None:
             vendor = self._selected_vendor
@@ -775,6 +843,76 @@ def _main_gtk4() -> int:
             self._refresh_providers()
             self._append_log(f"active provider: {config}")
             self._link_provider()
+
+        # --- muse local setup (delimited; see muse_setup.py) ---
+        def _setup_muse_local(self) -> None:
+            """Wizard in a thread: install local muse-mcp, check
+            login, configure stdio endpoint (thread preserved)."""
+            from .muse_setup import setup_muse_agent
+            thread = self.model_entry.get_text().strip() or None
+            self.muse_setup_button.set_sensitive(False)
+            self.link_result.set_text(
+                "setting up Muse agent locally…")
+
+            def progress(text):
+                GLib.idle_add(self._muse_setup_progress, text)
+
+            def work():
+                try:
+                    result = setup_muse_agent(progress, thread=thread)
+                except Exception as exc:  # never strand the button
+                    GLib.idle_add(self._muse_setup_failed, str(exc))
+                    return
+                GLib.idle_add(self._muse_setup_done, result)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _muse_setup_progress(self, text) -> bool:
+            self.link_result.set_text(text)
+            self._append_log(text)
+            return False
+
+        def _muse_setup_failed(self, detail) -> bool:
+            self.muse_setup_button.set_sensitive(True)
+            self.link_result.set_text(
+                f"Muse local setup failed: {detail}")
+            self._append_log(self.link_result.get_text())
+            return False
+
+        def _muse_setup_done(self, result) -> bool:
+            self.muse_setup_button.set_sensitive(True)
+            if result.ok:
+                thread = result.provider.split(":", 1)[1] \
+                    if ":" in result.provider else "default"
+                self.settings.provider = result.provider
+                self.settings.provider_base_urls["muse-agent"] = \
+                    result.endpoint
+                self._model_by_vendor["muse-agent"] = thread
+                self.provider.set_text(result.provider)
+                self._refresh_providers()
+                # Re-apply after refresh: endpoint stdio…, thread
+                # preserved even when it is not a preset.
+                self.base_entry.set_text(result.endpoint)
+                self.model_entry.set_text(thread)
+                # Setup already saved config; do not treat that
+                # write as an external change to reload.
+                self._config_mtime = Settings.mtime()
+                self.link_result.set_text(
+                    f"linked ✓ — {result.message}")
+                self.provider_summary.set_text(
+                    f"Provider: {result.provider} — linked ✓")
+                self._append_log(result.message)
+            elif result.needs_auth:
+                text = result.message + "\n" + "\n".join(
+                    f"{i}. {step}" for i, step in
+                    enumerate(result.next_steps, 1))
+                self.link_result.set_text(text)
+                self._append_log(result.message)
+            else:
+                self.link_result.set_text(result.message)
+                self._append_log(result.message)
+            return False
+        # --- end muse local setup ---
 
         def _send_text(self) -> None:
             text = self.entry.get_text().strip()
@@ -930,7 +1068,7 @@ def _main_gtk4() -> int:
             window.present()
             _try_tray(window)
 
-    app = App(application_id="si.minicode.swoop")
+    app = App(application_id="app.swoop.Swoop")
     return app.run(sys.argv[:1])
 
 

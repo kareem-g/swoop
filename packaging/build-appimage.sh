@@ -10,7 +10,7 @@ mkdir -p "$APPDIR/usr/lib/swoop" "$OUT"
 cp -R "$ROOT/swoop" "$ROOT/assets" "$APPDIR/usr/lib/swoop/"
 find "$APPDIR" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 cp "$ROOT/assets/icon.png" "$APPDIR/swoop.png"
-cp "$ROOT/packaging/si.minicode.swoop.desktop" "$APPDIR/swoop.desktop"
+cp "$ROOT/packaging/app.swoop.Swoop.desktop" "$APPDIR/swoop.desktop"
 sed -i 's/^Icon=.*/Icon=swoop/' "$APPDIR/swoop.desktop"
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

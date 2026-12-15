@@ -8,7 +8,7 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${SWOOP_PREFIX:-$HOME/.local/share/swoop}"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
-ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
+ICON_BASE="$HOME/.local/share/icons/hicolor"
 
 PYTHON="${PYTHON:-python3}"
 if ! command -v "$PYTHON" >/dev/null 2>&1; then
@@ -22,7 +22,7 @@ if sys.version_info < (3, 11):
 PY
 
 echo "Installing Swoop to $PREFIX"
-mkdir -p "$PREFIX" "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+mkdir -p "$PREFIX" "$BIN_DIR" "$APP_DIR" "$ICON_BASE"
 rm -rf "$PREFIX/app"
 mkdir -p "$PREFIX/app"
 cp -R "$SRC/swoop" "$PREFIX/app/"
@@ -44,7 +44,16 @@ SITE="$("$PREFIX/venv/bin/python" -c 'import site; print(site.getsitepackages()[
 printf '%s\n' "$PREFIX/app" > "$SITE/swoop-app.pth"
 chmod +x "$BIN_DIR/swoop"
 
-cp "$SRC/assets/icon.png" "$ICON_DIR/swoop.png" 2>/dev/null || true
+for size in 16 24 32 48 64 128 256 512; do
+    mkdir -p "$ICON_BASE/${size}x${size}/apps"
+    cp "$SRC/assets/icons/${size}x${size}/swoop.png" \
+        "$ICON_BASE/${size}x${size}/apps/swoop.png" 2>/dev/null \
+        || cp "$SRC/assets/icon.png" \
+            "$ICON_BASE/${size}x${size}/apps/swoop.png" 2>/dev/null \
+        || true
+done
+command -v gtk-update-icon-cache >/dev/null 2>&1 \
+    && gtk-update-icon-cache -q "$ICON_BASE" 2>/dev/null || true
 cat > "$APP_DIR/swoop.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -56,7 +65,22 @@ Terminal=false
 Categories=Utility;Accessibility;
 Keywords=voice;agent;automation;assistant;
 StartupNotify=true
+StartupWMClass=app.swoop.Swoop
 EOF
+chmod +x "$APP_DIR/swoop.desktop"
+# Desktop icon too, when a Desktop folder exists (GNOME needs the
+# file executable + trusted metadata to show/launch it).
+DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+if [ -d "$DESKTOP_DIR" ]; then
+    cp "$APP_DIR/swoop.desktop" "$DESKTOP_DIR/Swoop.desktop"
+    chmod +x "$DESKTOP_DIR/Swoop.desktop"
+    command -v gio >/dev/null 2>&1 && \
+        gio set "$DESKTOP_DIR/Swoop.desktop" \
+            metadata::trusted true 2>/dev/null || true
+    echo "Desktop icon: $DESKTOP_DIR/Swoop.desktop"
+fi
+command -v update-desktop-database >/dev/null 2>&1 \
+    && update-desktop-database "$APP_DIR" 2>/dev/null || true
 
 # Autostart fallback (works with or without a systemd user session):
 # only created when the user asks for it.

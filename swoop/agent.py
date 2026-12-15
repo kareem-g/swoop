@@ -143,6 +143,9 @@ class Agent:
         # web page -- most of a 95s run. Even then it is budgeted.
         if self.synthetic:
             return []
+        from . import mac
+        if mac.is_macos():
+            return []  # no AT-SPI on macOS; Drive/dry-run only
         if self.executor.mode != "background" \
                 and not self.settings.target_app:
             return []
@@ -599,6 +602,9 @@ def build_agent(settings: Settings, mode: str, confirm: ConfirmFn,
                 synthetic: bool = False,
                 control: StopControl | None = None) -> Agent:
     """Wire an Agent from settings + probed backends."""
+    from . import mac
+    if mode == "background" and mac.is_macos():
+        raise ValueError(mac.BACKGROUND_UNAVAILABLE)
     from .backends import choose_backends, probe_env
 
     env = probe_env()

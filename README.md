@@ -15,7 +15,8 @@ planner opens Text Editor and makes a grocery list. Idle time trimmed
 and sped up; actions untouched. Full clip:
 [assets/demo.mp4](assets/demo.mp4).*
 
-Swoop is a Linux desktop voice+screen agent. You talk or type; Swoop
+Swoop is a Linux desktop voice+screen agent (with a macOS port,
+below). You talk or type; Swoop
 watches the screen, a planner model streams back one command per line,
 and Swoop executes each line the moment it lands — under a safety gate,
 with dry-run as the default everywhere.
@@ -82,12 +83,80 @@ distro; `swoop doctor` names exactly what is missing. Typical sets:
 | openSUSE | `sudo zypper install python3-gobject gtk4 libadwaita-1-0 at-spi2-core xdg-desktop-portal libsecret-tools` |
 | Alpine | `sudo apk add py3-gobject3 gtk4.0 libadwaita at-spi2-core xdg-desktop-portal libsecret` |
 
-Also in `packaging/`: a Flatpak manifest (`si.minicode.swoop.yml`,
+Also in `packaging/`: a Flatpak manifest (`app.swoop.Swoop.yml`,
 portal-friendly permissions), `.deb` and `.rpm` build scripts/spec, an
 AppImage build script, and an optional systemd user unit for the brain
 (plain autostart entry works too; neither is required).
 
 Uninstall: `./uninstall.sh` (add `--purge` to also drop settings/logs).
+
+## macOS
+
+Swoop also runs on macOS (11+), stdlib-first: capture via the system
+`screencapture`, input via cliclick / Quartz (pyobjc) / System Events,
+apps launched with `open -a`, and a small Tkinter window instead of
+the GTK app. Dry-run is still the default; Drive is still a separate
+opt-in.
+
+```sh
+git clone https://github.com/kareem-g/swoop.git && cd swoop
+./packaging/install-mac.sh   # venv + ~/.local/bin/swoop + ~/Applications/Swoop.app
+swoop doctor                 # probes the two permissions below, for real
+swoop demo                   # scripted offline dry-run, no key needed
+swoop gui                    # the mac window (or open Swoop.app)
+```
+
+You need Python 3.11+ with Tkinter (the python.org installer has
+both; Homebrew: `brew install python python-tk`). The installer adds
+Pillow to the venv by default (Retina frames need downscaling);
+`SWOOP_MAC_PYOBJC=1 ./packaging/install-mac.sh` also adds pyobjc for
+Quartz input, `SWOOP_MAC_PYNPUT=1` adds pynput for the CLI Esc-Esc
+stop. Settings live in
+`~/Library/Application Support/Swoop/config.json`; API keys come
+from the environment, or from the login Keychain (service
+`swoop-<vendor>`, account `swoop`, read-only — add items in Keychain
+Access).
+
+**Permissions** — macOS gates capture and input per app, so grant
+them to the app that launches Swoop: Swoop.app if you open that,
+Terminal if you run the CLI from a terminal (grant both if you use
+both):
+
+1. **Screen Recording** — System Settings → Privacy & Security →
+   Screen Recording → enable Swoop (and/or Terminal), then quit and
+   reopen it. Without this, frames may show only the desktop
+   wallpaper instead of failing loudly; `swoop doctor` captures one
+   frame to check and deletes it unread.
+2. **Accessibility** — System Settings → Privacy & Security →
+   Accessibility → enable Swoop (and/or Terminal). Without it,
+   clicks and keystrokes are refused. If macOS asks about
+   **Automation** (controlling System Events), allow that too.
+3. **Microphone** — only for voice input, same settings pane.
+
+**Honest limits on macOS:**
+
+- **No Background mode.** Background is AT-SPI, which does not exist
+  on macOS. Drive (real pointer/keyboard) and dry-run only;
+  `--background` refuses with that message. Element (`#N`) commands
+  are likewise unavailable.
+- **Main display only.** `screencapture` grabs the main display;
+  other monitors are not in the frame. Retina coordinates are
+  handled (screenshot pixels map to screen points).
+- **Mouse needs a helper for the full set.** With neither cliclick
+  (`brew install cliclick`, preferred) nor pyobjc installed, only
+  left-click and keyboard work, via System Events — move, drag,
+  scroll, and right-click say so instead of pretending. Scroll
+  specifically needs Quartz (pyobjc). `swoop doctor` reports which
+  route you have.
+- **Voice** records through ffmpeg's avfoundation input
+  (`brew install ffmpeg`; microphone index via `SWOOP_MAC_MIC_INDEX`,
+  default 0) and transcribes through the same routes as Linux.
+  There is no global push-to-talk shortcut and no tray/overlay on
+  macOS; the window's Stop button and Esc-Esc (window focused) stop
+  a run, and CLI `--live` needs pynput for its global Esc-Esc.
+- The mac window is deliberately small: request entry, Go/Stop,
+  mode, Allow Drive, provider, log. Provider linking/settings live
+  in `config.json` and the environment, not in tabs.
 
 ## The app window
 
@@ -116,7 +185,7 @@ streamed responses.
 | `lmstudio` | `lmstudio:local-model` | local, none |
 | `vllm` | `vllm:Qwen/Qwen2.5-VL-7B` | local, none |
 | `openai-compatible` | `openai-compatible:my-model` | `SWOOP_COMPAT_API_KEY` |
-| `muse-agent` | `muse-agent:default` | bearer token (see below) |
+| `muse-agent` | `muse-agent:default` | none locally (see below); bearer token for a remote endpoint |
 | `demo` | `demo:scripted` | offline scripted |
 
 **Linking from the GUI:** open the **Providers** tab, pick a
@@ -160,18 +229,53 @@ endpoint (`SWOOP_STT_BASE_URL`).
 
 ### Delegate to your Muse agent (`muse-agent`)
 
-Not a model API — the agent itself. If you run a muse-mcp
-server that exposes your Muse agent over streamable HTTP
-(`muse_status` / `muse_send` /
-`muse_history`), Swoop can hand it the **whole task**:
+Not a model API — the agent itself. Swoop hands the **whole
+task** to your Muse agent through
+[muse-mcp](https://github.com/kleprevost/muse-mcp)
+(`muse_status` / `muse_send` / `muse_history`). The default is
+fully local: muse-mcp runs on this machine over stdio, talking
+to *your* Muse login. No remote endpoint and no bearer token —
+in particular, nothing of the author's is involved.
 
-1. Open the **Providers** tab, pick **Muse (agent)**.
-2. Set the **MCP endpoint** (your muse-mcp URL), paste its
-   **bearer token** (keyring only, or `SWOOP_MUSE_AGENT_TOKEN`),
-   and set the **thread** — `default` for the main chat, or a
-   side-chat alias/id (the "model" field: `muse-agent:<thread>`).
-3. **Link / Test** runs a real `muse_status` check, then
-   **Use this provider**.
+**Local setup (recommended, one command or one click):**
+
+```sh
+swoop setup-muse        # or: Providers tab → Muse (agent) →
+                        # "Set up Muse agent locally"
+```
+
+That installs muse-mcp into `~/.local/share/swoop/muse-mcp`
+(a venv, via uv when present, else venv+pip; needs git and
+network the first time), checks your login with
+`muse-mcp doctor`, saves the provider as
+`muse-agent:<thread>` (your existing thread is preserved;
+`default` = main chat) with endpoint
+`stdio:~/.local/share/swoop/muse-mcp/bin/muse-mcp`, and proves
+it with a real `muse_status` call. Re-running is safe (install
+is skipped; `swoop setup-muse --update` upgrades muse-mcp).
+
+The one step only you can do is the first login export, because
+it reads your own Chrome session: if setup says authentication
+is missing, it prints the exact steps — log in at
+<https://muse.ai> in Chrome and keep a Muse tab open and
+focused, make sure `agent-browser` is installed (setup installs
+it via `npm i -g agent-browser` when npm is present), run
+`~/.local/share/swoop/muse-mcp/bin/muse-mcp auth export`, then
+run `swoop setup-muse` again. Cookies are stored by muse-mcp
+in `~/.config/muse-cli/cookies.txt` (mode 0600); Swoop never
+reads, copies, or prints them. When the login expires, repeat
+the export and setup. Honest limit: muse-mcp uses Muse's
+internal, unversioned gateway API, which can change or break
+without notice.
+
+**Remote endpoint (optional):** if you already run a muse-mcp
+server exposed over streamable HTTP, open the **Providers**
+tab, pick **Muse (agent)**, set the **MCP endpoint** to its
+URL, paste its **bearer token** (keyring only, or
+`SWOOP_MUSE_AGENT_TOKEN`), set the **thread**, then
+**Link / Test** and **Use this provider**. An endpoint of
+`stdio` (run `muse-mcp` from PATH) or `stdio:<command...>`
+selects the local transport and needs no token.
 
 Honest limits, by design: `muse_send` is text-only, so there is
 no screenshot-frame streaming and no per-command dispatch — Swoop
@@ -184,9 +288,7 @@ agent latency, not planner latency. **Dry-run refuses to
 delegate** (nothing is sent — another agent's actions cannot be
 previewed); Background and Drive both delegate, with the mode
 named in the message. Esc/stop abandons the wait; the agent may
-keep working server-side. Bring your own muse-mcp endpoint and
-token — the shipped default endpoint is the author's server and
-will reject your token.
+keep working server-side.
 
 ## Command grammar
 
@@ -240,6 +342,7 @@ done "..."               finished, with a summary
 
 ```
 swoop doctor                       checks + exact fix commands
+swoop setup-muse                   install local muse-mcp + login check
 swoop demo                         offline scripted dry-run
 swoop gui                          desktop app
 swoop run --text "..." [--dry-run|--background|--live]

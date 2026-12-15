@@ -23,6 +23,7 @@ import base64
 import json
 import os
 import select
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -45,9 +46,13 @@ DEFAULT_BASE = {
     "lmstudio": "http://127.0.0.1:1234/v1",
     "vllm": "http://127.0.0.1:8000/v1",
     "openai-compatible": "http://127.0.0.1:8080/v1",
-    # Streamable-HTTP MCP endpoint of a muse-mcp server. Override with
-    # SWOOP_MUSE_AGENT_BASE_URL or the Providers tab endpoint field.
-    "muse-agent": "https://monitor.minicode.si/muse-mcp/mcp",
+    # Local muse-mcp over stdio by default (no endpoint/token of
+    # anyone else's): bare "stdio" runs `muse-mcp` from PATH;
+    # `swoop setup-muse` installs one and saves
+    # "stdio:<venv>/bin/muse-mcp". A streamable-HTTP MCP URL still
+    # works. Override with SWOOP_MUSE_AGENT_BASE_URL or the
+    # Providers tab endpoint field.
+    "muse-agent": "stdio",
 }
 VENDORS = tuple(DEFAULT_BASE) + ("claude-session", "demo")
 # Vendors speaking the OpenAI chat-completions dialect.
@@ -239,14 +244,19 @@ def _http_stream(url: str, headers: dict, body: dict,
 #
 # This is NOT a planner model and NOT a model API. A muse-mcp server
 # exposes the Muse agent itself (muse_status / muse_threads /
-# muse_send / muse_history) over streamable HTTP. muse_send is text
+# muse_send / muse_history) over MCP: locally over stdio (endpoint
+# "stdio" or "stdio:<command...>", no token -- the default; see
+# swoop/muse_setup.py) or remotely over streamable HTTP (endpoint
+# URL + bearer token). muse_send is text
 # only -- there is no way to attach a screenshot frame -- so Swoop
 # cannot drive it turn by turn. Instead Swoop hands the WHOLE task
 # to the agent in one muse_send; the agent controls this machine
 # with its own tools (SSH, capture, Swoop's own MCP server, ...)
 # and replies with a summary. Swoop injects nothing itself.
-# The bearer token comes from the keyring / SWOOP_MUSE_AGENT_TOKEN
-# and is never logged.
+# The bearer token (HTTP only) comes from the keyring /
+# SWOOP_MUSE_AGENT_TOKEN and is never logged. In stdio mode Swoop
+# spawns the local muse-mcp subprocess; muse-mcp owns its own auth
+# cookies -- Swoop never reads or prints them.
 # --------------------------------------------------------------------------
 
 MUSE_AGENT_WAIT_S = 600.0
@@ -351,24 +361,101 @@ def muse_reply_text(value) -> tuple[str, str]:
     return "", "Muse agent reply had no text"
 
 
-class MuseAgentClient:
-    """Minimal streamable-HTTP MCP client (stdlib only).
+def is_stdio_endpoint(endpoint: str) -> bool:
+    """True for the local transport: "stdio" or "stdio:<command...>"."""
+    text = (endpoint or "").strip()
+    return text == "stdio" or text.startswith("stdio:")
 
-    initialize -> notifications/initialized -> tools/call, carrying
-    the Mcp-Session-Id header when the server issues one. `opener`
-    is injectable for tests: opener(request, timeout) -> response
-    with .status, .headers, .read()."""
+
+def stdio_command(endpoint: str) -> list[str]:
+    """Endpoint -> argv for the local muse-mcp subprocess.
+
+    Bare "stdio" (or "stdio:") runs `muse-mcp` from PATH;
+    "stdio:<command...>" is split shell-style, so
+    "stdio:/path/to/venv/bin/muse-mcp" and extra args both work."""
+    text = (endpoint or "").strip()
+    rest = text[len("stdio:"):].strip() if text.startswith("stdio:") \
+        else ""
+    if not rest:
+        return ["muse-mcp"]
+    try:
+        argv = shlex.split(rest)
+    except ValueError as exc:
+        raise ProviderError(
+            f"bad stdio Muse agent command {rest!r}: {exc}") from None
+    if not argv:
+        return ["muse-mcp"]
+    return argv
+
+
+class MuseAgentClient:
+    """Minimal MCP client (stdlib only), two transports.
+
+    HTTP endpoint: streamable-HTTP POSTs, carrying the
+    Mcp-Session-Id header when the server issues one; `opener` is
+    injectable for tests. Stdio endpoint ("stdio[:<command...>]"):
+    spawns the local muse-mcp subprocess and speaks newline-
+    delimited JSON-RPC over its stdin/stdout; no token is used or
+    sent. Either way: initialize -> notifications/initialized ->
+    tools/call. `popen_factory` is injectable for stdio tests.
+    Call close() to end a stdio subprocess."""
 
     def __init__(self, endpoint: str, token: str = "",
-                 timeout: float = 30.0, opener=None) -> None:
+                 timeout: float = 30.0, opener=None,
+                 popen_factory=None) -> None:
         self.endpoint = (endpoint or "").strip()
-        self.token = token or ""
+        # Stdio is a local subprocess: a token is never needed and
+        # must never be passed to it.
+        self.token = "" if is_stdio_endpoint(self.endpoint) \
+            else (token or "")
         self.timeout = timeout
         self._opener = opener
+        self._popen_factory = popen_factory
         self._session_id = ""
         self._next_id = 0
         self._initialized = False
+        self._proc: subprocess.Popen | None = None
+        self._stdio_buffer = b""
+        self._stderr_file = None
 
+    @property
+    def stdio(self) -> bool:
+        return is_stdio_endpoint(self.endpoint)
+
+    def close(self) -> None:
+        """End the stdio subprocess (no-op for HTTP)."""
+        proc, self._proc = self._proc, None
+        self._initialized = False
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.close()
+            except Exception:
+                pass
+            self._stderr_file = None
+
+    # ------------------------------------------------------ HTTP
     def _post(self, payload: dict, timeout: float) -> dict:
         headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
@@ -418,13 +505,143 @@ class MuseAgentClient:
                 f"Muse agent endpoint unreachable: {exc}",
                 [self.token])) from None
 
+    # ------------------------------------------------------ stdio
+    def _ensure_proc(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        argv = stdio_command(self.endpoint)
+        # stderr to a temp file: a pipe nobody drains would fill
+        # and deadlock a chatty server; the tail is useful (scrubbed)
+        # when the server dies.
+        self._stderr_file = tempfile.TemporaryFile()
+        factory = self._popen_factory or subprocess.Popen
+        try:
+            self._proc = factory(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=self._stderr_file)
+        except FileNotFoundError:
+            self.close()
+            raise ProviderError(
+                f"local muse-mcp command not found: {argv[0]}; run "
+                "`swoop setup-muse` (or the Providers tab setup "
+                "button) to install it locally") from None
+        except OSError as exc:
+            self.close()
+            raise ProviderError(scrub(
+                f"could not start local muse-mcp ({argv[0]}): {exc}",
+                [self.token])) from None
+        self._stdio_buffer = b""
+        return self._proc
+
+    def _stderr_tail(self) -> str:
+        try:
+            if self._stderr_file is None:
+                return ""
+            self._stderr_file.seek(0, os.SEEK_END)
+            size = self._stderr_file.tell()
+            self._stderr_file.seek(max(0, size - 2000))
+            text = self._stderr_file.read().decode("utf-8", "replace")
+            lines = [ln.strip() for ln in text.splitlines()
+                     if ln.strip()]
+            return scrub(lines[-1][:300], [self.token]) if lines else ""
+        except Exception:
+            return ""
+
+    def _stdio_send(self, payload: dict) -> None:
+        proc = self._ensure_proc()
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write((json.dumps(payload) + "\n").encode())
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            tail = self._stderr_tail()
+            raise ProviderError(
+                "local muse-mcp exited while Swoop was talking to it"
+                + (f": {tail}" if tail else
+                   "; run `swoop setup-muse` to check the local "
+                   "install and login")) from None
+
+    def _stdio_read_message(self, deadline: float) -> dict:
+        """Next JSON-RPC message from the subprocess, by deadline."""
+        proc = self._ensure_proc()
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            newline = self._stdio_buffer.find(b"\n")
+            if newline >= 0:
+                line = self._stdio_buffer[:newline]
+                self._stdio_buffer = self._stdio_buffer[newline + 1:]
+                if not line.strip():
+                    continue
+                try:
+                    message = json.loads(
+                        line.decode("utf-8", "replace"))
+                except json.JSONDecodeError:
+                    continue    # stray non-JSON stdout noise
+                if isinstance(message, dict):
+                    return message
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.close()
+                raise ProviderError(
+                    "local muse-mcp did not answer in time; it may "
+                    "still be working -- check the Muse thread, or "
+                    "run `swoop setup-muse` to verify the login")
+            ready, _w, _x = select.select([fd], [], [], remaining)
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:       # EOF: server exited
+                tail = self._stderr_tail()
+                code = proc.poll()
+                self.close()
+                raise ProviderError(
+                    "local muse-mcp exited"
+                    + (f" (code {code})" if code is not None else "")
+                    + (f": {tail}" if tail else
+                       " without answering; run `swoop setup-muse` "
+                       "to check the local install and login"))
+            self._stdio_buffer += chunk
+
+    def _stdio_rpc(self, payload: dict, timeout: float) -> dict:
+        self._stdio_send(payload)
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self._stdio_read_message(deadline)
+            if message.get("id") == payload.get("id") and (
+                    "result" in message or "error" in message):
+                return message
+            if "method" in message and "id" in message:
+                # Server -> client request (e.g. ping): answer
+                # minimally so the server is not left waiting.
+                reply = {"jsonrpc": "2.0", "id": message["id"],
+                         "result": {}}
+                if message.get("method") != "ping":
+                    reply = {"jsonrpc": "2.0", "id": message["id"],
+                             "error": {"code": -32601,
+                                       "message": "not supported "
+                                                  "by swoop"}}
+                self._stdio_send(reply)
+            # Notifications and other ids: keep reading.
+
+    # ------------------------------------------------------ shared
     def _rpc(self, method: str, params: dict,
              timeout: float | None = None) -> dict:
         self._next_id += 1
-        return self._post(
-            {"jsonrpc": "2.0", "id": self._next_id,
-             "method": method, "params": params},
-            self.timeout if timeout is None else timeout)
+        payload = {"jsonrpc": "2.0", "id": self._next_id,
+                   "method": method, "params": params}
+        limit = self.timeout if timeout is None else timeout
+        if self.stdio:
+            return self._stdio_rpc(payload, limit)
+        return self._post(payload, limit)
+
+    def _notify(self, method: str) -> None:
+        payload = {"jsonrpc": "2.0", "method": method}
+        if self.stdio:
+            self._stdio_send(payload)
+        else:
+            self._post(payload, self.timeout)
 
     def initialize(self) -> dict:
         message = self._rpc("initialize", {
@@ -439,11 +656,11 @@ class MuseAgentClient:
             raise ProviderError("Muse agent endpoint did not "
                                 "complete MCP initialize")
         try:
-            self._post({"jsonrpc": "2.0",
-                        "method": "notifications/initialized"},
-                       self.timeout)
+            self._notify("notifications/initialized")
         except ProviderError:
-            pass    # some servers 202/404 the notification; fine
+            if self.stdio:
+                raise
+            pass    # some HTTP servers 202/404 the notification; fine
         self._initialized = True
         return result
 
@@ -451,7 +668,8 @@ class MuseAgentClient:
                   timeout: float | None = None):
         if not self.endpoint:
             raise ProviderError("no Muse agent endpoint set; add "
-                                "one in the Providers tab")
+                                "one in the Providers tab, or run "
+                                "`swoop setup-muse` for a local one")
         if not self._initialized:
             self.initialize()
         message = self._rpc(
@@ -459,14 +677,16 @@ class MuseAgentClient:
             {"name": name, "arguments": arguments or {}}, timeout)
         return mcp_result_value(message, self.token)
 
-
 def muse_agent_status(endpoint: str, token: str = "",
                       opener=None) -> str:
     """Link/Test: one muse_status call -> plain summary (no secrets)."""
     # muse_status talks to the agent gateway; it can take a while.
     client = MuseAgentClient(endpoint, token, timeout=90.0,
                               opener=opener)
-    value = client.call_tool("muse_status")
+    try:
+        value = client.call_tool("muse_status")
+    finally:
+        client.close()
     if isinstance(value, dict):
         identity = value.get("identity") or value.get("name") or ""
         if isinstance(identity, dict):
@@ -795,9 +1015,13 @@ def _acquire_session_lock(stop_check=None, status=None):
 class Provider:
     def __init__(self, spec: ProviderSpec, key: str | None = None) -> None:
         self.spec = spec
-        # Session/local/demo vendors need no API key; never look one up.
-        if key is None and spec.vendor in ("demo", "claude-session"):
+        # Session/local/demo vendors need no API key; never look one
+        # up. Same for muse-agent over local stdio (no token).
+        if key is None and (spec.vendor in ("demo", "claude-session")
+                            or (spec.vendor == "muse-agent"
+                                and is_stdio_endpoint(spec.base_url))):
             key = ""
+        self._muse_client: MuseAgentClient | None = None
         self.key = get_key(spec.vendor) if key is None else key
         self._demo_turn = 0
         self.last_transport_ms = 0.0
@@ -834,6 +1058,10 @@ class Provider:
                 pass
 
     def stop(self) -> None:
+        if self._muse_client is not None:
+            # Kill the local muse-mcp subprocess too; the agent may
+            # keep working server-side, Swoop just stops waiting.
+            self._muse_client.close()
         for proc in (self._proc, self._warm_proc):
             if proc is not None and proc.poll() is None:
                 try:
@@ -928,8 +1156,10 @@ class Provider:
         return None if model in ("", "default", "main") else model
 
     def muse_client(self, timeout: float = 30.0) -> MuseAgentClient:
-        return MuseAgentClient(self.spec.base_url, self.key,
-                                timeout=timeout)
+        client = MuseAgentClient(self.spec.base_url, self.key,
+                                  timeout=timeout)
+        self._muse_client = client
+        return client
 
     def delegate(self, task: str, mode: str = "drive") -> str:
         """Hand the whole task to the Muse agent; return its reply.
@@ -951,12 +1181,14 @@ class Provider:
         outcome: dict = {}
 
         def work() -> None:
+            client = self.muse_client(timeout=wait_s + 60)
             try:
-                outcome["value"] = self.muse_client(
-                    timeout=wait_s + 60).call_tool(
-                        "muse_send", arguments, timeout=wait_s + 60)
+                outcome["value"] = client.call_tool(
+                    "muse_send", arguments, timeout=wait_s + 60)
             except BaseException as exc:  # surfaced on the main thread
                 outcome["error"] = exc
+            finally:
+                client.close()
 
         worker = threading.Thread(target=work, daemon=True)
         worker.start()

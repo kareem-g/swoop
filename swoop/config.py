@@ -1,8 +1,11 @@
 """Config + secret handling.
 
-Settings live in ~/.config/swoop/config.json (no secrets in it, ever).
-API keys come from the environment first, then the Secret Service via
-`secret-tool` when available. Keys are never written to files or logs.
+Settings live in ~/.config/swoop/config.json on Linux,
+~/Library/Application Support/Swoop/config.json on macOS (no secrets
+in it, ever). API keys come from the environment first, then the
+Secret Service via `secret-tool` (Linux) or the login Keychain via
+`security` (macOS, read-only here). Keys are never written to files
+or logs by Swoop.
 """
 from __future__ import annotations
 
@@ -10,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -27,14 +31,28 @@ ENV_KEYS = {
 LOCAL_VENDORS = {"ollama", "lmstudio", "vllm", "demo", "claude-session"}
 
 
+def _is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
+def _mac_support_dir() -> Path:
+    return Path.home() / "Library" / "Application Support" / "Swoop"
+
+
 def config_dir() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "swoop"
+    if os.environ.get("XDG_CONFIG_HOME"):
+        return Path(os.environ["XDG_CONFIG_HOME"]) / "swoop"
+    if _is_macos():
+        return _mac_support_dir()
+    return Path.home() / ".config" / "swoop"
 
 
 def data_dir() -> Path:
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
-    return Path(base) / "swoop"
+    if os.environ.get("XDG_DATA_HOME"):
+        return Path(os.environ["XDG_DATA_HOME"]) / "swoop"
+    if _is_macos():
+        return _mac_support_dir()
+    return Path.home() / ".local" / "share" / "swoop"
 
 
 def state_dir() -> Path:
@@ -43,9 +61,11 @@ def state_dir() -> Path:
     Portal restore tokens live here (0600), NOT in config.json, so
     saving settings can never wipe a granted capture permission.
     """
-    base = os.environ.get("XDG_STATE_HOME") or str(
-        Path.home() / ".local/state")
-    return Path(base) / "swoop"
+    if os.environ.get("XDG_STATE_HOME"):
+        return Path(os.environ["XDG_STATE_HOME"]) / "swoop"
+    if _is_macos():
+        return _mac_support_dir() / "state"
+    return Path.home() / ".local" / "state" / "swoop"
 
 
 def runs_dir() -> Path:
@@ -62,7 +82,7 @@ class Settings:
     allow_drive: bool = False             # separate opt-in for real pointer
     autostart_brain: bool = True
     floating_companion: bool = False  # opt-in overlay; thinking lives in-app
-    capture_backend: str = "auto"  # auto|mutter|portal|grim|gnome-screenshot|mss|scrot|import
+    capture_backend: str = "auto"  # auto|mutter|portal|grim|gnome-screenshot|mss|scrot|import|screencapture
     accent: str = "#7c5cff"
     target_app: str = ""                  # AT-SPI app name for Background
     exclude_apps: list = field(default_factory=list)
@@ -81,6 +101,42 @@ class Settings:
             return cls(**{k: v for k, v in data.items() if k in known})
         except Exception:
             return cls()
+
+    @staticmethod
+    def config_path() -> Path:
+        return config_dir() / "config.json"
+
+    @classmethod
+    def mtime(cls) -> float:
+        try:
+            return cls.config_path().stat().st_mtime
+        except Exception:
+            return 0.0
+
+    def adopt_external(self, fresh: "Settings",
+                       gui_provider: str) -> bool:
+        """Adopt provider fields changed on disk (external edit)
+        when the GUI has not itself changed them since load.
+        Returns True when anything was adopted. Prevents a stale
+        GUI from overwriting e.g. a muse-agent thread set in
+        config.json back to the old value on the next save."""
+        changed = False
+        if fresh.provider != self.provider \
+                and gui_provider.strip() == self.provider:
+            self.provider = fresh.provider
+            changed = True
+        if fresh.provider_base_urls != self.provider_base_urls:
+            merged = dict(fresh.provider_base_urls)
+            merged.update({k: v for k, v in
+                           self.provider_base_urls.items()
+                           if k not in merged})
+            if merged != self.provider_base_urls:
+                self.provider_base_urls = merged
+                changed = True
+        if fresh.decider != self.decider:
+            self.decider = fresh.decider
+            changed = True
+        return changed
 
     def save(self) -> Path:
         config_dir().mkdir(parents=True, exist_ok=True)
@@ -105,6 +161,19 @@ def get_key(vendor: str) -> str:
                 return out.stdout.strip()
         except Exception:
             pass
+    if _is_macos() and shutil.which("security"):
+        # Login Keychain, read-only: service "swoop-<vendor>",
+        # account "swoop". Add items in Keychain Access; Swoop
+        # never writes keys (the CLI would need the secret in argv).
+        try:
+            out = subprocess.run(
+                ["security", "find-generic-password", "-a", "swoop",
+                 "-s", f"swoop-{vendor}", "-w"],
+                capture_output=True, text=True, timeout=5)
+            if out.returncode == 0:
+                return out.stdout.strip()
+        except Exception:
+            pass
     return ""
 
 
@@ -122,22 +191,29 @@ def store_key(vendor: str, key: str) -> bool:
         return False
 
 
-def key_source(vendor: str) -> str:
+def key_source(vendor: str, endpoint: str = "") -> str:
     if vendor == "claude-session":
         return "not needed (Claude login via Claude Code CLI)"
     if vendor == "muse-agent":
+        endpoint = endpoint or os.environ.get(
+            "SWOOP_MUSE_AGENT_BASE_URL", "")
+        if endpoint == "stdio" or endpoint.startswith("stdio:"):
+            return "not needed (local muse-mcp over stdio)"
         env_name = ENV_KEYS[vendor]
         if os.environ.get(env_name):
             return f"bearer token from environment ({env_name})"
         if get_key(vendor):
-            return "bearer token in Secret Service"
-        return "missing (set SWOOP_MUSE_AGENT_TOKEN or save it " \
-               "in the Providers tab)"
+            return ("bearer token in Keychain" if _is_macos()
+                    else "bearer token in Secret Service")
+        return "missing for a remote endpoint (set " \
+               "SWOOP_MUSE_AGENT_TOKEN, save it in the Providers " \
+               "tab, or run `swoop setup-muse` for local stdio, " \
+               "which needs no token)"
     env_name = ENV_KEYS.get(vendor, "")
     if env_name and os.environ.get(env_name):
         return f"environment ({env_name})"
     if vendor in LOCAL_VENDORS:
         return "not needed (local)"
     if get_key(vendor):
-        return "Secret Service"
+        return "Keychain" if _is_macos() else "Secret Service"
     return "missing"

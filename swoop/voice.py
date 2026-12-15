@@ -1,4 +1,5 @@
-"""Voice in: mic capture (PipeWire > PulseAudio > ALSA) + transcription.
+"""Voice in: mic capture (PipeWire > PulseAudio > ALSA; ffmpeg
+avfoundation on macOS) + transcription.
 
 Transcription routes, probed in order:
   1. local whisper.cpp binary (`whisper-cli` / `whisper-cpp` / `main`)
@@ -38,6 +39,17 @@ def capture_command(audio_backend: str, wav_path: str,
     elif audio_backend == "pulse":
         cmd = ["parecord", "--rate=16000", "--channels=1",
                "--file-format=wav", wav_path]
+    elif audio_backend == "avfoundation":
+        # macOS: ffmpeg avfoundation audio device (index from
+        # SWOOP_MAC_MIC_INDEX, default 0 = first microphone).
+        # Needs the Microphone permission for the launching app.
+        index = os.environ.get("SWOOP_MAC_MIC_INDEX", "0")
+        cmd = ["ffmpeg", "-y", "-f", "avfoundation", "-i", f":{index}",
+               "-ar", "16000", "-ac", "1"]
+        if seconds:
+            cmd += ["-t", str(max(1, round(seconds)))]
+        cmd.append(wav_path)
+        return cmd
     elif audio_backend == "alsa":
         cmd = ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1",
                wav_path]
