@@ -1,6 +1,6 @@
-# Swoop
+# Swoop — OpenAI Skydive Linux Alternative
 
-**Talk, it clicks.**
+**Talk, it clicks.** Voice + screen agent for Linux that works with any model.
 
 ![Swoop intro](assets/intro.gif)
 
@@ -10,7 +10,7 @@
 
 ![Swoop real run](assets/demo.gif)
 
-*Real screen recording on Ubuntu/GNOME: an Evren `gemma-4-31b` vision
+*Real screen recording on Ubuntu/GNOME: a `gemma-4-31b` vision
 planner opens Text Editor and makes a grocery list. Idle time trimmed
 and sped up; actions untouched. Full clip:
 [assets/demo.mp4](assets/demo.mp4).*
@@ -40,13 +40,20 @@ with dry-run as the default everywhere.
 
 ## Try it in 60 seconds
 
+Download `swoop-0.2.4.tar.gz` (or the `.deb`) from the
+[latest release](https://github.com/kareem-g/swoop/releases/latest), or
+clone the source:
+
 ```sh
-tar xzf swoop-0.2.4.tar.gz && cd swoop-0.2.4
+git clone https://github.com/kareem-g/swoop.git && cd swoop
 ./install.sh          # user-local, no elevated rights, Python 3.11+
 swoop doctor          # what works here + fix commands for the rest
 swoop demo            # scripted offline dry-run — no key, no network
 swoop gui             # the desktop app
 ```
+
+From the release tarball instead: `tar xzf swoop-0.2.4.tar.gz && cd
+swoop-0.2.4 && ./install.sh`.
 
 Then give it a model:
 
@@ -279,3 +286,7 @@ whisper; nothing leaves the machine.
 python3 -m unittest discover -s tests   # offline, no key/display
 python3 tools/make_assets.py            # redraw icon + intro frames
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
