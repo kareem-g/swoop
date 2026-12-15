@@ -177,6 +177,11 @@ confirmed in the GUI.
 Audio: PipeWire, then PulseAudio, then ALSA. GUI: GTK4 + libadwaita
 preferred, GTK3 fallback, zero GUI deps for CLI/brain/MCP.
 
+Verified on real hardware 2026-12-15: Ubuntu 24.04, GNOME Wayland,
+dual display — install, `doctor`, `demo`, portal frame capture, and
+the GUI + companion windows all work. Other rows are covered by
+backend-selection tests.
+
 ## FAQ
 
 **It asks for screen-share permission.** That is your compositor's
