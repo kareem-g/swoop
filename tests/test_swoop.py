@@ -472,30 +472,54 @@ if args == ["auth", "status"]:
                       "subscriptionType": "pro",
                       "email": "should-not-surface@example.com"}))
     raise SystemExit(0)
-# planner call: record argv/env/frame, then stream partial deltas
-prompt = sys.stdin.read()
-note(argv=args, prompt_has_frame="frame.png" in prompt,
-     frame_exists=os.path.exists("frame.png"),
-     frame_mode=oct(os.stat("frame.png").st_mode & 0o777)
-     if os.path.exists("frame.png") else "",
-     cwd=os.getcwd(),
-     api_key_in_env="ANTHROPIC_API_KEY" in os.environ)
-if mode == "logged-out":
-    print(json.dumps({"type": "result", "is_error": True,
-                      "result": "Not logged in. Please run /login"}))
-    raise SystemExit(1)
-if mode == "limit":
-    print(json.dumps({"type": "result", "is_error": True,
-                      "result": "Usage limit reached"}))
-    raise SystemExit(1)
-for chunk in ['say "on it"\ncli', 'ck 10 20\n', 'done "finished"\n']:
-    print(json.dumps({"type": "stream_event", "event": {
-        "type": "content_block_delta",
-        "delta": {"type": "text_delta", "text": chunk}}}), flush=True)
-print(json.dumps({"type": "assistant", "message": {"content": [
-    {"type": "text", "text": 'say "on it"\nclick 10 20\ndone "finished"\n'}]}}))
-print(json.dumps({"type": "result", "is_error": False,
-                  "result": 'say "on it"\nclick 10 20\ndone "finished"'}))
+# planner call: warm stream-json loop (one reply per input line),
+# or one-shot when stdin is a plain prompt.
+def respond(prompt):
+    note(argv=args, prompt_has_frame=("frame.png" in prompt
+                                     or '"type": "image"' in prompt
+                                     or '"type":"image"' in prompt),
+         inline_image='"image"' in prompt,
+         frame_exists=os.path.exists("frame.png"),
+         cwd=os.getcwd(),
+         api_key_in_env="ANTHROPIC_API_KEY" in os.environ)
+    if mode == "logged-out":
+        print(json.dumps({"type": "result", "is_error": True,
+                          "result": "Not logged in. Please run /login"}),
+              flush=True)
+        return 1
+    if mode == "limit":
+        print(json.dumps({"type": "result", "is_error": True,
+                          "result": "Usage limit reached"}), flush=True)
+        return 1
+    for chunk in ['say "on it"\ncli', 'ck 10 20\n', 'done "finished"\n']:
+        print(json.dumps({"type": "stream_event", "event": {
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": chunk}}}),
+            flush=True)
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "text",
+         "text": 'say "on it"\nclick 10 20\ndone "finished"\n'}]}}),
+        flush=True)
+    print(json.dumps({"type": "result", "is_error": False,
+                      "result": 'say "on it"\nclick 10 20\ndone "finished"'}),
+          flush=True)
+    return 0
+
+if mode == "crash-first":
+    prior = 0
+    if log and os.path.exists(log):
+        prior = len(open(log).read().splitlines())
+    note(argv=args, crash=True)
+    if prior == 0:
+        raise SystemExit(1)
+if "--input-format" in args:
+    for line in sys.stdin:
+        if line.strip():
+            rc = respond(line)
+            if rc:
+                raise SystemExit(rc)
+else:
+    raise SystemExit(respond(sys.stdin.read()))
 '''
 
 
@@ -551,10 +575,16 @@ class ClaudeSessionTest(unittest.TestCase):
                          "haiku")
         self.assertIn("stream-json", entry["argv"])
         self.assertTrue(entry["prompt_has_frame"])
-        self.assertTrue(entry["frame_exists"])
-        self.assertEqual(entry["frame_mode"], "0o600")
+        self.assertTrue(entry["inline_image"])  # no Read round-trip
+        self.assertFalse(entry["frame_exists"])
         self.assertFalse(entry["api_key_in_env"])  # session, not key
-        # Temp frame dir deleted after the turn.
+        self.assertIn("--input-format", entry["argv"])
+        self.assertIn("--safe-mode", entry["argv"])
+        # Warm process: second turn reuses it (one spawn, two replies).
+        text2 = "".join(provider.stream(providers.Turn(
+            system="sys", user_text="again", image_png=b"\x89PNG x")))
+        self.assertIn('done "finished"', text2)
+        provider.close()
         self.assertFalse(os.path.exists(entry["cwd"]))
 
     def test_status_states(self):
@@ -849,7 +879,7 @@ class SessionRetryLockTest(unittest.TestCase):
         counter = pathlib.Path(tmp) / "count"
         script.write_text(
             "#!/bin/sh\n"
-            "cat > /dev/null\n"
+            "read line\n"
             f"n=$(cat {counter} 2>/dev/null || echo 0)\n"
             f"n=$((n+1)); echo $n > {counter}\n"
             + ("if [ $n -eq 1 ]; then exit 1; fi\n" if fail_first
@@ -1225,3 +1255,70 @@ class PermanentCaptureTest(unittest.TestCase):
         png = screen._composite([(0, 0, 100, 50, left),
                                  (100, 0, 80, 60, right)])
         self.assertEqual(png_dimensions(png), (180, 60))
+
+
+class SpeedPassTest(unittest.TestCase):
+    """0.2.4: warm session, verifier skip, smaller frames, budgets."""
+
+    def test_done_looks_verified(self):
+        from swoop.decider import done_looks_verified, looks_blocked
+        self.assertTrue(done_looks_verified(
+            "Open Chromium and go to github.com",
+            "github.com is loading, GitHub header showing"))
+        self.assertFalse(done_looks_verified(
+            "Open Chromium and go to github.com", "something happened"))
+        self.assertFalse(looks_blocked(
+            "github.com is loading. The GitHub header and the "
+            "Sign in / Sign up buttons are showing, but the rest of "
+            "the page was still blank when I looked."))
+
+    def test_jpeg_frame_smaller(self):
+        from swoop.screen import jpeg_encode, synthetic_frame
+        frame = synthetic_frame(1600, 900)
+        data, w, h = jpeg_encode(frame.png, max_width=1280)
+        if data[:2] == b"\xff\xd8":      # Pillow present
+            self.assertEqual((w, h), (1280, 720))
+
+    def test_atspi_budget_constants(self):
+        from swoop import atspi
+        self.assertLessEqual(atspi.TIME_BUDGET_S, 1.0)
+        self.assertLessEqual(atspi.MAX_NODES, 2000)
+
+    def test_warm_crash_respawn_retry(self):
+        # First warm process dies instantly; provider respawns once.
+        tmp = tempfile.mkdtemp(prefix="swoop-fake-claude-")
+        cli = os.path.join(tmp, "claude")
+        Path(cli).write_text(FAKE_CLAUDE)
+        os.chmod(cli, 0o755)
+        log = os.path.join(tmp, "log.jsonl")
+        old = {k: os.environ.get(k) for k in
+               ("SWOOP_CLAUDE_CLI", "FAKE_CLAUDE_MODE", "FAKE_CLAUDE_LOG",
+                "XDG_STATE_HOME")}
+        os.environ.update(SWOOP_CLAUDE_CLI=cli,
+                          FAKE_CLAUDE_MODE="crash-first",
+                          FAKE_CLAUDE_LOG=log, XDG_STATE_HOME=tmp)
+        try:
+            provider = providers.Provider(
+                providers.ProviderSpec.parse("claude-session:haiku"))
+            text = "".join(provider.stream(providers.Turn(
+                system="sys", user_text="hi", image_png=b"\x89PNG x")))
+            provider.close()
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIn('done "finished"', text)
+
+
+class SessionDeciderDefaultTest(unittest.TestCase):
+    def test_build_agent_session_decider_is_heuristic(self):
+        from swoop.agent import build_agent
+        from swoop.config import Settings
+        agent = build_agent(Settings(), "dry-run",
+                            confirm=lambda c, r: True,
+                            provider_text="claude-session:sonnet",
+                            synthetic=True)
+        self.assertIsNone(agent.decider.provider)
+        agent.provider.close()

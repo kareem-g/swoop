@@ -115,6 +115,17 @@ def replay_table(records: list[dict]) -> str:
         cells = " ".join(f"{totals[c] / n:7.0f}" for c in CLOCKS)
         lines.append(f"{'avg':>3} {'':>4} {cells} "
                      f"{sum(totals.values()) / n:8.0f}")
+    for t in records:
+        if t.get("type") == "turn":
+            lines.append(
+                f"turn {t.get('turn')}: total {t.get('turn_total_ms', 0):.0f} "
+                f"observ {t.get('observation_ms', 0):.0f} "
+                f"elements {t.get('elements_ms', 0):.0f} "
+                f"startup {t.get('startup_ms', 0):.0f} "
+                f"first_chunk {t.get('first_chunk_ms', 0):.0f} "
+                f"stream {t.get('stream_ms', 0):.0f} "
+                f"image {t.get('image_kb', 0)}KB"
+                + (" warm" if t.get("warm") else ""))
     lines.append("(all times in ms)")
     if end:
         lines.append(f"summary: {end.get('summary', '')}")

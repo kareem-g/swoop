@@ -7,18 +7,19 @@ Dry-run (takeover); Esc-Esc stops and releases held input.
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from . import atspi
 from .config import Settings, runs_dir
-from .decider import Decider, looks_blocked
+from .decider import Decider, done_looks_verified, looks_blocked
 from .executor import Executor, pointer_position
 from .grammar import GRAMMAR_HELP, Command, LineSplitter, ParseError, parse_line
 from .providers import Provider, ProviderError, ProviderSpec, Turn
 from .safety import Risk, StopControl, assess
-from .screen import Frame, Screen, crop, synthetic_frame
+from .screen import Frame, Screen, crop, jpeg_encode, synthetic_frame
 from .timing import ActionTiming, RunLog
 
 SYSTEM_PROMPT = """You are Swoop, a careful desktop agent on Linux.
@@ -28,6 +29,12 @@ or say so instead of guessing. Never type passwords. Stop and ask
 (say ...) before anything irreversible unless the user explicitly asked
 for that exact action.
 
+Batch predictable sequences in ONE turn instead of spending a model
+turn per step: to visit a website, one turn is open "Browser",
+wait 800, press ctrl+l, type the URL with \n, wait 800 -- then verify
+on the next screenshot. If the browser is already open in the
+screenshot, skip the open. Only split turns when the next step
+depends on what the screen shows (dialogs, search results, editors).
 To open an app that is not already open, use: open "App Name", then
 wait 800, then look at the next screenshot. wait MS means wait UP TO
 MS milliseconds: it returns the moment the screen visibly changes
@@ -130,7 +137,14 @@ class Agent:
         return frame, (time.monotonic() - started) * 1000
 
     def _elements(self) -> list:
+        # Drive/dry-run planners act on screenshot coordinates; the
+        # AT-SPI walk is only needed for Background mode or an
+        # explicit target app. Unbounded it cost ~70s on a loaded
+        # web page -- most of a 95s run. Even then it is budgeted.
         if self.synthetic:
+            return []
+        if self.executor.mode != "background" \
+                and not self.settings.target_app:
             return []
         try:
             return atspi.list_elements(self.settings.target_app)
@@ -217,6 +231,14 @@ class Agent:
             # "error" event made the GUI show the failure twice.)
             self._emit("state", state="error", summary=self.state.summary)
         finally:
+            for _p in (self.provider,
+                       getattr(self.decider, "provider", None)):
+                _close = getattr(_p, "close", None)
+                if _close is not None:
+                    try:
+                        _close()
+                    except Exception:
+                        pass
             self.executor.release_all()
             log.finish(self.state.summary or "finished")
             self._emit("state", state="done" if self.state.done else "idle",
@@ -225,16 +247,29 @@ class Agent:
         return self.state
 
     def _turn(self, turn_no: int, log: RunLog) -> bool:
+        turn_started = time.monotonic()
         self._current_sequence = []
         frame, observation_ms = self._observe()
+        elements_started = time.monotonic()
         elements = self._elements()
+        elements_ms = (time.monotonic() - elements_started) * 1000
         self.executor.elements = elements
         image = self._inspect_crop or frame.png
         self._inspect_crop = None
+        image_media_type = "image/png"
+        sent_w, sent_h = frame.width, frame.height
+        if self.provider.spec.vendor == "claude-session":
+            # Smaller JPEG: less for the model to ingest every turn.
+            # Coordinates stay consistent: executor maps from the
+            # SENT image size, and the context line says so.
+            image, sent_w, sent_h = jpeg_encode(image, max_width=1280)
+            if image[:2] == b"\xff\xd8":
+                image_media_type = "image/jpeg"
+            self.executor.frame_size = (sent_w, sent_h)
 
         context_lines = [f"User request: {self.state.request}",
                          f"Mode: {self.executor.mode}",
-                         f"Frame: {frame.width}x{frame.height} "
+                         f"Frame: {sent_w}x{sent_h} "
                          f"captured {time.strftime('%H:%M:%S', time.localtime(frame.captured_at))}"
                          + (" (masked: excluded app in front)"
                             if frame.masked else "")]
@@ -254,8 +289,8 @@ class Agent:
                 "commands will be refused.")
         if elements:
             dw, dh = self.executor.display_size
-            sx = frame.width / dw if dw else 1.0
-            sy = frame.height / dh if dh else 1.0
+            sx = sent_w / dw if dw else 1.0
+            sy = sent_h / dh if dh else 1.0
             context_lines.append(
                 f"Accessibility elements in {self.settings.target_app or 'focused app'} "
                 "(coordinates are screenshot pixels):")
@@ -265,7 +300,8 @@ class Agent:
         user_text = "\n".join(context_lines)
 
         turn = Turn(system=SYSTEM_PROMPT, user_text=user_text,
-                    image_png=image, history=self.state.history[-8:])
+                    image_png=image, image_media_type=image_media_type,
+                    history=self.state.history[-8:])
         splitter = LineSplitter()
         produced: list[str] = []
         stream_started = time.monotonic()
@@ -310,6 +346,19 @@ class Agent:
                     finished = True
         self.state.history.append(("user", user_text))
         self.state.history.append(("assistant", "\n".join(produced)))
+        # Turn-level timing: where the wall time actually went,
+        # including gaps no action clock covers (elements walk,
+        # provider startup/first chunk, verifier).
+        log.write({"type": "turn", "turn": turn_no,
+                   "observation_ms": round(observation_ms, 1),
+                   "elements_ms": round(elements_ms, 1),
+                   "elements": len(elements),
+                   "image_kb": round(len(image) / 1024, 1),
+                   "stream_ms": round(
+                       (time.monotonic() - stream_started) * 1000, 1),
+                   "turn_total_ms": round(
+                       (time.monotonic() - turn_started) * 1000, 1),
+                   **getattr(self.provider, "last_timing", {})})
         return finished
 
     def _handle_line(self, line: str, turn_no: int, log: RunLog,
@@ -446,7 +495,9 @@ class Agent:
                            summary=self.state.summary)
                 return True
             if self.executor.mode != "dry-run" and not self.synthetic \
-                    and self.screen is not None:
+                    and self.screen is not None \
+                    and not done_looks_verified(self.state.request,
+                                                str(cmd.args[0])):
                 try:
                     fresh = self.screen.capture()
                     verdict = self.decider.ask(
@@ -495,14 +546,21 @@ def build_agent(settings: Settings, mode: str, confirm: ConfirmFn,
     spec = ProviderSpec.parse(provider_text or settings.provider)
     provider = Provider(spec)
     decider_spec_text = decider_text or settings.decider
-    decider_provider = (Provider(ProviderSpec.parse(decider_spec_text))
-                        if decider_spec_text else provider)
+    if decider_spec_text:
+        decider_provider = Provider(
+            ProviderSpec.parse(decider_spec_text))
+    elif spec.vendor == "claude-session":
+        # No extra CLI call per decision check: local heuristics.
+        # An explicit decider in settings/CLI still wins.
+        decider_provider = None
+    else:
+        decider_provider = provider
     decider = Decider(decider_provider)
     control = control or StopControl()
     # Esc-Esc must kill a session CLI subprocess mid-turn, not just
     # stop consuming its output.
     provider.set_stop_check(lambda: control.stopped)
-    if decider_provider is not provider:
+    if decider_provider is not None and decider_provider is not provider:
         decider_provider.set_stop_check(lambda: control.stopped)
     executor = Executor(mode=mode, backend=choice.input,
                         target_app=settings.target_app)

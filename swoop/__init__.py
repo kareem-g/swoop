@@ -5,6 +5,6 @@ screen, a planner model streams one command per line, and Swoop executes
 them under a safety gate. Dry-run is the default everywhere.
 """
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 APP_NAME = "Swoop"
 TAGLINE = "Talk, it clicks."

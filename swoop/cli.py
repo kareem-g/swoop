@@ -137,10 +137,15 @@ def cmd_run(args) -> int:
         except Exception:
             provider = None
         decider = Decider(provider)
-        if not decider.ask("for_me", request).answer:
+        _for_me = decider.ask("for_me", request).answer
+        _complete = decider.ask("complete", request).answer \
+            if _for_me else False
+        if provider is not None:
+            provider.close()
+        if not _for_me:
             print("That did not sound addressed to Swoop; not acting.", flush=True)
             return 0
-        if not decider.ask("complete", request).answer:
+        if not _complete:
             print("That sounded cut off; say it again in full.", flush=True)
             return 0
     if not request:
@@ -217,6 +222,7 @@ def cmd_bench(args) -> int:
     total = (time.monotonic() - started) * 1000
     print(f"provider first chunk {first:.0f} ms, full reply "
           f"{total:.0f} ms ({chars} chars)")
+    provider.close()
     return 0
 
 

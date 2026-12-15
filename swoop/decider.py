@@ -56,9 +56,10 @@ BLOCKED_WORDS = re.compile(
 # Mere "Sign in / Sign up buttons are showing" is a loaded page, not
 # a wall. Sign-in counts as blocked only with wall context.
 _SIGNIN_WALL = re.compile(
-    r"\b(sign[- ]?in|log[- ]?in)\b[^.]{0,60}"
+    r"\b(sign[- ]?in|log[- ]?in)\b[^.]{0,30}"
     r"\b(required|must|needed|redirect|verify|complete|continue|"
-    r"page|wall|prompt|before)\b"
+    r"wall|prompt|before)\b"
+    r"|\b(sign[- ]?in|log[- ]?in) page\b"
     r"|\b(redirected|must|required|needs?)\b[^.]{0,60}"
     r"\b(sign[- ]?in|log[- ]?in)\b",
     re.IGNORECASE)
@@ -72,7 +73,7 @@ def looks_blocked(text: str) -> bool:
 
 
 _DONE_WORDS = re.compile(
-    r"\b(done|finished|complete|saved|sent|success|all set)\b",
+    r"\b(done|finished|complete|saved|sent|success|all set|loaded|showing|open)\b",
     re.IGNORECASE)
 
 
@@ -151,3 +152,21 @@ class Decider:
                 raise ValueError("choice not in options")
             return Decision(choice, "provider")
         return Decision(bool(data.get("answer")), "provider")
+
+
+_STOP = {"open", "go", "to", "the", "a", "an", "and", "in", "on",
+         "with", "for", "please", "make", "create", "it", "this"}
+
+
+def done_looks_verified(request: str, summary: str) -> bool:
+    """Cheap local done check: the summary names the request's key
+    tokens (app/site/object) -- enough to skip a verifier model
+    call. Doubt (low overlap) still goes to the decider."""
+    tokens = [t for t in re.findall(r"[a-z0-9][a-z0-9.-]*",
+                                    (request or "").lower())
+              if t not in _STOP and len(t) > 2]
+    if not tokens:
+        return False
+    low = (summary or "").lower()
+    hits = sum(1 for t in tokens if t in low)
+    return hits >= max(1, (len(tokens) + 1) // 2)

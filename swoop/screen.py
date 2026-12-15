@@ -81,6 +81,33 @@ def downscale(png: bytes, max_width: int = 1600) -> bytes:
     return out.getvalue()
 
 
+def jpeg_encode(png: bytes, max_width: int = 1280,
+                quality: int = 72) -> tuple[bytes, int, int]:
+    """Frame -> smaller JPEG for the planner (bytes, width, height).
+
+    A 1600px PNG screenshot is ~200KB+ of base64 the model must ingest
+    every turn; 1280px JPEG q72 is a fraction of that and UI text
+    stays readable. Falls back to the PNG unchanged without Pillow.
+    """
+    w, h = png_dimensions(png)
+    try:
+        from PIL import Image
+    except Exception:
+        return png, w, h
+    try:
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        if img.width > max_width:
+            ratio = max_width / img.width
+            img = img.resize(
+                (max_width, max(1, int(img.height * ratio))),
+                Image.BILINEAR)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=quality)
+        return out.getvalue(), img.width, img.height
+    except Exception:
+        return png, w, h
+
+
 def crop(png: bytes, x: int, y: int, w: int, h: int) -> bytes:
     try:
         from PIL import Image

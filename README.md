@@ -41,7 +41,7 @@ with dry-run as the default everywhere.
 ## Try it in 60 seconds
 
 ```sh
-tar xzf swoop-0.2.3.tar.gz && cd swoop-0.2.3
+tar xzf swoop-0.2.4.tar.gz && cd swoop-0.2.4
 ./install.sh          # user-local, no elevated rights, Python 3.11+
 swoop doctor          # what works here + fix commands for the rest
 swoop demo            # scripted offline dry-run — no key, no network
@@ -143,7 +143,10 @@ ready, missing, or logged out. The API-key route still works too:
 `anthropic:claude-sonnet-5-5` or `anthropic:claude-haiku-5-5` with
 `ANTHROPIC_API_KEY`. Session models can also be the decider
 (`--decider claude-session:haiku`), though each check is a CLI call,
-so a small API/local decider is snappier. Voice transcription uses a local whisper.cpp /
+so a small API/local decider is snappier. By default a session
+planner uses local heuristic decision checks (no extra CLI call).
+One warm CLI process serves a whole run, with the screenshot sent
+inline — no fresh process or file-read round-trip per turn. Voice transcription uses a local whisper.cpp /
 faster-whisper when present, else an OpenAI-compatible transcription
 endpoint (`SWOOP_STT_BASE_URL`).
 

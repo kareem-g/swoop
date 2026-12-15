@@ -187,9 +187,13 @@ class SwoopMCP:
             provider = Provider(ProviderSpec.parse(spec_text))
         except Exception:
             provider = None
-        decision = Decider(provider).ask(
-            str(args.get("kind", "")), str(args.get("text", "")),
-            args.get("options"))
+        try:
+            decision = Decider(provider).ask(
+                str(args.get("kind", "")), str(args.get("text", "")),
+                args.get("options"))
+        finally:
+            if provider is not None:
+                provider.close()
         return {"answer": decision.answer, "source": decision.source,
                 "detail": decision.detail}
 
@@ -224,7 +228,7 @@ class SwoopMCP:
                     "protocolVersion": params.get(
                         "protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "swoop", "version": "0.2.3"}}
+                    "serverInfo": {"name": "swoop", "version": "0.2.4"}}
             elif method == "notifications/initialized":
                 return None
             elif method == "tools/list":

@@ -87,6 +87,7 @@ class Turn:
     system: str
     user_text: str
     image_png: bytes | None = None
+    image_media_type: str = "image/png"
     history: list | None = None      # [(role, text), ...] prior turns
 
 
@@ -99,7 +100,8 @@ def shape_openai(spec: ProviderSpec, turn: Turn) -> dict:
     if turn.image_png:
         b64 = base64.b64encode(turn.image_png).decode()
         content.append({"type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{b64}"}})
+                        "image_url": {"url": "data:" + turn.image_media_type
+                                      + f";base64,{b64}"}})
     messages = [{"role": "system", "content": turn.system}]
     for role, text in turn.history or []:
         messages.append({"role": role, "content": text})
@@ -112,7 +114,7 @@ def shape_anthropic(spec: ProviderSpec, turn: Turn) -> dict:
     content: list = []
     if turn.image_png:
         content.append({"type": "image", "source": {
-            "type": "base64", "media_type": "image/png",
+            "type": "base64", "media_type": turn.image_media_type,
             "data": base64.b64encode(turn.image_png).decode()}})
     content.append({"type": "text", "text": turn.user_text})
     messages = [{"role": r, "content": t} for r, t in (turn.history or [])]
@@ -125,7 +127,7 @@ def shape_gemini(spec: ProviderSpec, turn: Turn) -> dict:
     parts: list = [{"text": turn.user_text}]
     if turn.image_png:
         parts.append({"inline_data": {
-            "mime_type": "image/png",
+            "mime_type": turn.image_media_type,
             "data": base64.b64encode(turn.image_png).decode()}})
     contents = [{"role": "user" if r == "user" else "model",
                  "parts": [{"text": t}]} for r, t in (turn.history or [])]
@@ -373,6 +375,35 @@ def session_prompt(turn: Turn, frame_name: str = "") -> str:
 
 
 def session_argv(cli: str, spec: ProviderSpec, system: str) -> list[str]:
+    """Warm persistent session: ONE CLI process per run, stream-json
+    in AND out, screenshot inline as an image block (no Read-tool
+    round-trip = no second model call per turn), minimal startup
+    surface (safe mode, no tools/skills/MCP, low effort -- this is a
+    click-planner, not a coding task). Measured on a real desktop:
+    ~1.3s/turn sonnet vs 5-10s for a fresh process + frame Read."""
+    return [cli, "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--model", session_model(spec.model),
+            "--system-prompt", system,
+            "--safe-mode",
+            "--tools=",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--effort", "low",
+            "--no-session-persistence",
+            "--prompt-suggestions", "false",
+            # Hitting the turn cap exits 1 with empty stderr/result
+            # -- the recurring "code 1 and no message" failure.
+            "--max-turns", "10"]
+
+
+def session_argv_legacy(cli: str, spec: ProviderSpec,
+                        system: str) -> list[str]:
+    """One-shot fallback for CLIs without stream-json input / safe
+    mode: fresh process, frame file + Read tool."""
     return [cli, "-p",
             "--output-format", "stream-json",
             "--verbose",
@@ -383,11 +414,32 @@ def session_argv(cli: str, spec: ProviderSpec, system: str) -> list[str]:
             "--disallowedTools",
             "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task",
             "--strict-mcp-config",
-            # Read(frame) + answer is 2 turns; a re-read or a
-            # correction round must not exhaust the budget: hitting
-            # the cap exits 1 with empty stderr/result -- the
-            # recurring "code 1 and no message" failure.
             "--max-turns", "10"]
+
+
+def session_user_message(turn: Turn, include_history: bool) -> dict:
+    """One stream-json user message: inline image + text."""
+    content: list = []
+    if turn.image_png:
+        content.append({"type": "image", "source": {
+            "type": "base64", "media_type": turn.image_media_type,
+            "data": base64.b64encode(turn.image_png).decode()}})
+    parts: list[str] = []
+    if include_history:
+        for role, text in turn.history or []:
+            parts.append(f"[{role}]\n{text}")
+    parts.append(turn.user_text)
+    if turn.image_png:
+        parts.append(
+            "The attached image is the current screenshot. Coordinates "
+            "in your commands are pixels of that image.")
+    parts.append(
+        "Reply with ONLY command lines, one per line, exactly as the "
+        "grammar in the system prompt defines. No explanations, no "
+        "markdown fences, no tool calls.")
+    content.append({"type": "text", "text": "\n\n".join(parts)})
+    return {"type": "user",
+            "message": {"role": "user", "content": content}}
 
 
 def session_delta(event: dict) -> tuple[str, bool]:
@@ -484,6 +536,17 @@ class Provider:
         self._proc: subprocess.Popen | None = None
         self._session_events: list[str] = []
         self._session_transient = False
+        # Warm persistent session state (one CLI process per run).
+        self._warm_proc: subprocess.Popen | None = None
+        self._warm_lock = None
+        self._warm_system = ""
+        self._warm_turns = 0
+        self._warm_stderr = None
+        self._warm_tmp = None
+        self._session_legacy = False
+        # Per-turn provider timing for the run log / replay:
+        # startup (process spawn, 0 when warm), first_chunk, total.
+        self.last_timing: dict = {}
 
     def set_stop_check(self, check) -> None:
         """check() -> True means stop now (Esc-Esc); kills the CLI."""
@@ -501,12 +564,59 @@ class Provider:
                 pass
 
     def stop(self) -> None:
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
+        for proc in (self._proc, self._warm_proc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        """End the warm session (run finished): close stdin so the
+        CLI exits, release the cross-process lock."""
+        proc = self._warm_proc
+        self._warm_proc = None
+        self._warm_turns = 0
+        self._warm_system = ""
+        if proc is not None:
             try:
-                proc.kill()
+                if proc.stdin is not None:
+                    proc.stdin.close()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if self._warm_stderr is not None:
+            try:
+                self._warm_stderr.close()
+            except Exception:
+                pass
+            self._warm_stderr = None
+        if self._warm_tmp is not None:
+            self._warm_tmp.cleanup()
+            self._warm_tmp = None
+        if self._warm_lock is not None:
+            try:
+                self._warm_lock.close()
+            except Exception:
+                pass
+            self._warm_lock = None
+
+    def __del__(self):  # warm process must not outlive its owner
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def stream(self, turn: Turn) -> Iterator[str]:
         """Yield text chunks as the model produces them."""
@@ -544,25 +654,124 @@ class Provider:
             yield "\n"
 
     def _session_stream(self, turn: Turn) -> Iterator[str]:
-        """One session turn, with ONE automatic retry on the
-        transient code-1/no-message failure (concurrent CLI calls
-        colliding). Never retries after text was yielded -- that
-        would duplicate commands already dispatched."""
+        """One session turn on the WARM process, with ONE automatic
+        retry (respawn) on transient failure before any text was
+        yielded. Never retries after text -- that would duplicate
+        commands already dispatched."""
         for attempt in (1, 2):
             self._session_transient = False
             try:
-                yield from self._session_stream_once(turn)
+                if self._session_legacy:
+                    yield from self._session_stream_once(turn)
+                else:
+                    yield from self._warm_stream_once(turn)
                 return
             except ProviderError:
                 if attempt == 1 and self._session_transient and \
                         not getattr(self, "_session_yielded", False):
                     self._status(
                         "Claude session hiccup — retrying once…")
-                    time.sleep(2)
+                    self.close()
+                    time.sleep(1)
                     continue
                 raise
 
+    def _spawn_warm(self, cli: str, system: str) -> float:
+        """Start the warm CLI process; returns startup ms."""
+        started = time.monotonic()
+        self._warm_lock = _acquire_session_lock(self._stop_check,
+                                                self._status)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+        self._warm_tmp = tempfile.TemporaryDirectory(
+            prefix="swoop-session-")
+        stderr_path = Path(self._warm_tmp.name) / "stderr.txt"
+        self._warm_stderr = open(stderr_path, "wb")
+        self._warm_stderr_path = stderr_path
+        self._warm_proc = subprocess.Popen(
+            session_argv(cli, self.spec, system),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=self._warm_stderr, cwd=self._warm_tmp.name, env=env)
+        self._proc = self._warm_proc
+        self._warm_system = system
+        self._warm_turns = 0
+        return (time.monotonic() - started) * 1000
+
+    def _warm_stream_once(self, turn: Turn) -> Iterator[str]:
+        cli = find_claude_cli()
+        if not cli:
+            raise ProviderError(
+                "Claude Code CLI not found. Install it, run `claude` "
+                "once and log in, then set the model to "
+                "claude-session:sonnet (no API key needed).")
+        timeout = float(os.environ.get("SWOOP_CLAUDE_SESSION_TIMEOUT",
+                                       "240"))
+        started = time.monotonic()
+        startup_ms = 0.0
+        if self._warm_proc is None or self._warm_proc.poll() is not None \
+                or self._warm_system != turn.system:
+            self.close()
+            startup_ms = self._spawn_warm(cli, turn.system)
+        proc = self._warm_proc
+        assert proc is not None and proc.stdin is not None
+        message = session_user_message(
+            turn, include_history=self._warm_turns == 0)
+        try:
+            proc.stdin.write((json.dumps(message) + "\n").encode())
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            self._session_transient = True
+            self._session_yielded = False
+            raise ProviderError(plain_session_error(
+                "the Claude Code CLI exited with code 1 and no message"))
+        self._warm_turns += 1
+        yield from self._read_session(proc, started, timeout,
+                                      warm=True)
+        self.last_timing = {
+            "startup_ms": round(startup_ms, 1),
+            "first_chunk_ms": round(
+                getattr(self, "_first_chunk_ms", 0.0), 1),
+            "tool_read_ms": 0.0,
+            "provider_total_ms": round(
+                (time.monotonic() - started) * 1000, 1),
+            "warm": startup_ms == 0.0,
+        }
+        if getattr(self, "_session_error", "") and \
+                not getattr(self, "_session_yielded", False):
+            detail = self._session_error
+            # Old CLI without stream-json input / safe mode: fall
+            # back to the one-shot path for the rest of the run.
+            if "unknown option" in detail.lower():
+                self._session_legacy = True
+                self.close()
+                self._session_transient = True
+            raise ProviderError(plain_session_error(detail))
+        if not getattr(self, "_session_result_seen", False):
+            # EOF can arrive a beat before the exit status does.
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        if proc.poll() is not None and \
+                not getattr(self, "_session_result_seen", False):
+            # Warm process died mid-turn (crash): transient, respawn.
+            raw = ""
+            try:
+                raw = self._warm_stderr_path.read_text(
+                    encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+            if "unknown option" in raw.lower():
+                self._session_legacy = True
+            self._session_transient = True
+            events = ", ".join(self._session_events[-5:])
+            raise ProviderError(plain_session_error(
+                raw or f"the Claude Code CLI exited with code "
+                       f"{proc.returncode} and no message"
+                       + (f" (last events: {events})" if events else "")))
+
     def _session_stream_once(self, turn: Turn) -> Iterator[str]:
+        """Legacy one-shot path (old CLIs): fresh process, frame file."""
         cli = find_claude_cli()
         if not cli:
             raise ProviderError(
@@ -581,8 +790,6 @@ class Provider:
                 frame_path.write_bytes(turn.image_png)
                 os.chmod(frame_path, 0o600)
             prompt = session_prompt(turn, frame_name)
-            # Session means session: drop API-key env so the CLI uses
-            # the login, not key billing. Nothing secret is read here.
             env = {k: v for k, v in os.environ.items()
                    if k not in ("ANTHROPIC_API_KEY",
                                 "ANTHROPIC_AUTH_TOKEN")}
@@ -601,7 +808,7 @@ class Provider:
                          stderr_path, started, timeout):
         with open(stderr_path, "wb") as stderr_file:
             proc = subprocess.Popen(
-                session_argv(cli, self.spec, turn.system),
+                session_argv_legacy(cli, self.spec, turn.system),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=stderr_file, cwd=tmp, env=env)
             self._proc = proc
@@ -632,8 +839,6 @@ class Provider:
                 pass
             detail = raw or getattr(self, "_session_error", "")
             if not detail.strip():
-                # Code 1 + no message + no error event: the
-                # concurrent-invocation collision signature.
                 self._session_transient = proc.returncode == 1
                 events = ", ".join(
                     getattr(self, "_session_events", [])[-5:])
@@ -648,13 +853,18 @@ class Provider:
                 self._session_error))
 
     def _read_session(self, proc: subprocess.Popen, started: float,
-                      timeout: float) -> Iterator[str]:
-        """Parse stream-json lines as they arrive; kill on stop/timeout."""
+                      timeout: float,
+                      warm: bool = False) -> Iterator[str]:
+        """Parse stream-json lines as they arrive; kill on stop/timeout.
+        Warm mode returns at the result event, process stays alive."""
         self._session_yielded = False
         self._session_error = ""
         self._session_events = []
+        self._session_result_seen = False
+        self._first_chunk_ms = 0.0
         saw_partial = False
-        buffer = b""
+        buffer = getattr(self, "_warm_buffer", b"") if warm else b""
+        self._warm_buffer = b""
         fd = proc.stdout.fileno()  # type: ignore[union-attr]
         deadline = started + timeout
         while True:
@@ -667,15 +877,20 @@ class Provider:
                 raise ProviderError(
                     f"Claude session timed out after {timeout:.0f}s. "
                     "Try claude-session:haiku for faster replies.")
-            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
-            if not ready:
-                if proc.poll() is not None:
+            if b"\n" not in buffer:
+                ready, _, _ = select.select(
+                    [fd], [], [], min(0.5, remaining))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
                     break
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            buffer += chunk
+                if not self._first_chunk_ms:
+                    self._first_chunk_ms = \
+                        (time.monotonic() - started) * 1000
+                buffer += chunk
             while b"\n" in buffer:
                 raw_line, buffer = buffer.split(b"\n", 1)
                 text, saw_partial = self._session_event(
@@ -686,6 +901,9 @@ class Provider:
                             (time.monotonic() - started) * 1000
                     self._session_yielded = True
                     yield text
+                if warm and self._session_result_seen:
+                    self._warm_buffer = buffer
+                    return
         if buffer.strip():
             text, saw_partial = self._session_event(buffer, saw_partial)
             if text:
@@ -711,6 +929,7 @@ class Provider:
         self._session_events.append(summary)
         self._session_events = self._session_events[-20:]
         if event.get("type") == "result":
+            self._session_result_seen = True
             if event.get("is_error"):
                 self._session_error = str(event.get("result") or
                                           event.get("error") or "")

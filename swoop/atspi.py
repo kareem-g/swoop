@@ -7,9 +7,18 @@ role/name/bounds) immediately before acting, and we refuse if changed.
 """
 from __future__ import annotations
 
+import time
+from collections import deque
 from dataclasses import dataclass
 
 MAX_ELEMENTS = 60
+# Hard budgets: a loaded web page exposes a huge accessibility tree and
+# every node is a D-Bus round-trip. Unbounded, one walk took ~70s on a
+# real desktop (the whole 95s github run was mostly this). Elements are
+# a planner aid, never worth seconds: stop at the budget and return
+# what we have.
+TIME_BUDGET_S = 0.8
+MAX_NODES = 1500
 INTERESTING_ROLES = {
     "push button", "toggle button", "check box", "radio button", "link",
     "text", "entry", "password text", "combo box", "menu item", "tab",
@@ -86,13 +95,16 @@ def list_apps() -> list[str]:
 
 
 def list_elements(target_app: str = "",
-                  limit: int = MAX_ELEMENTS) -> list[Element]:
-    """Walk accessibility trees (bounded). Focused app and the shell
-    (dock/overview) come first so the element budget is spent where
-    the planner can act; duplicates (same app/role/name, e.g. a dock
-    mirrored on two monitors) are listed once."""
+                  limit: int = MAX_ELEMENTS,
+                  time_budget_s: float = TIME_BUDGET_S,
+                  max_nodes: int = MAX_NODES) -> list[Element]:
+    """Walk accessibility trees (bounded by elements, nodes AND time).
+    Only the focused app and the shell are walked unless a target app
+    is named; duplicates (same app/role/name, e.g. a dock mirrored on
+    two monitors) are listed once."""
     if not available():
         return []
+    deadline = time.monotonic() + max(0.05, time_budget_s)
     Atspi = _atspi()
     desktop = Atspi.get_desktop(0)
     roots = []
@@ -116,15 +128,28 @@ def list_elements(target_app: str = "",
             return 2
 
         roots.sort(key=rank)
+        # Walking every app on the desktop is the slow path (dozens of
+        # apps, huge web trees). Focused app + shell is where the
+        # planner can act; if focus is unknown, shell only.
+        keep = [r for r in roots
+                if (focused and r[0] == focused)
+                or r[0] in ("gnome-shell", "plasmashell")]
+        roots = keep or roots[:1]
     elements: list[Element] = []
     seen: set = set()
+    nodes = 0
     for app_name, root in roots:
-        if len(elements) >= limit:
+        if len(elements) >= limit or time.monotonic() > deadline:
             break
         # Breadth-first within one app, apps in rank order.
-        queue = [(root, 0)]
+        queue = deque([(root, 0)])
         while queue and len(elements) < limit:
-            obj, depth = queue.pop(0)
+            nodes += 1
+            if nodes > max_nodes:
+                return elements
+            if nodes % 32 == 0 and time.monotonic() > deadline:
+                return elements
+            obj, depth = queue.popleft()
             try:
                 role = (obj.get_role_name() or "").lower()
                 states = obj.get_state_set()
