@@ -1328,7 +1328,7 @@ class SessionDeciderDefaultTest(unittest.TestCase):
 class MuseAgentTest(unittest.TestCase):
     """Mock streamable-HTTP MCP server: initialize/call/SSE/errors."""
 
-    def _serve(self, sse=False, fail_tool=False):
+    def _serve(self, sse=False, fail_tool=False, gateway_fail_first=False):
         import http.server
         import threading
         seen = []
@@ -1368,6 +1368,14 @@ class MuseAgentTest(unittest.TestCase):
                     result = {"content": [{"type": "text", "text":
                                 json.dumps({"identity": "Dune",
                                             "sessions": [1, 2]})}]}
+                elif gateway_fail_first and not getattr(
+                        Handler, "_failed_once", False):
+                    Handler._failed_once = True
+                    result = {"content": [{"type": "text", "text":
+                                json.dumps({"ok": False, "error": {
+                                    "code": "GATEWAY_ERROR",
+                                    "message": "Muse gateway "
+                                               "connection failed."}})}]}
                 elif fail_tool:
                     result = {"isError": True, "content": [
                         {"type": "text", "text": "boom tok-123"}]}
@@ -1477,6 +1485,16 @@ class MuseAgentTest(unittest.TestCase):
         self.assertIn("open notes", args["message"])
         self.assertIn("background", args["message"])
         self.assertEqual(args["wait_seconds"], 5.0)
+
+    def test_delegate_retries_once_on_gateway_failure(self):
+        url, seen = self._serve(gateway_fail_first=True)
+        self._env(url)
+        provider = providers.Provider(
+            providers.ProviderSpec.parse("muse-agent:default"))
+        reply = provider.delegate("open notes", mode="drive")
+        self.assertIn("task done", reply)
+        calls = [x for x in seen if x["method"] == "tools/call"]
+        self.assertEqual(len(calls), 2)
 
     def test_agent_dry_run_refuses_and_drive_delegates(self):
         from swoop.agent import build_agent

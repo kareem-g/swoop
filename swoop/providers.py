@@ -989,6 +989,17 @@ class Provider:
                 f"Muse agent delegation failed: {error}",
                 [self.key])) from None
         reply, error_text = muse_reply_text(outcome.get("value"))
+        if error_text and "gateway connection failed" in error_text \
+                and not getattr(self, "_delegate_retried", False):
+            # Connection died before/at dispatch (server now tolerates
+            # poll failures, so this is pre-dispatch): retry once.
+            self._delegate_retried = True
+            try:
+                self._status("Muse gateway connection failed — "
+                             "retrying once…")
+                return self.delegate(task, mode=mode)
+            finally:
+                self._delegate_retried = False
         if error_text:
             raise ProviderError(scrub(error_text, [self.key]))
         return reply

@@ -18,6 +18,7 @@ import json
 import socket
 import struct
 import threading
+import time
 
 from .agent import build_agent
 from .config import Settings
@@ -123,9 +124,16 @@ class BrainSession:
                 pass
         elif kind == "run":
             if self._task_thread and self._task_thread.is_alive():
+                name = (getattr(self, "_task_name", "") or "task")[:60]
+                elapsed = int(time.monotonic()
+                              - getattr(self, "_task_started", 0))
                 self.send({"type": "error",
-                           "error": "a task is already running"})
+                           "error": f"already running: {name!r} "
+                                    f"({elapsed}s) — Stop it first, "
+                                    "then run the new task"})
                 return
+            self._task_name = (message.get("text") or "task").strip()
+            self._task_started = time.monotonic()
             self.control = StopControl()
             self._task_thread = threading.Thread(
                 target=self._run_task, args=(message,), daemon=True,

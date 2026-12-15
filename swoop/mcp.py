@@ -228,7 +228,7 @@ class SwoopMCP:
                     "protocolVersion": params.get(
                         "protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "swoop", "version": "0.2.5"}}
+                    "serverInfo": {"name": "swoop", "version": "0.2.6"}}
             elif method == "notifications/initialized":
                 return None
             elif method == "tools/list":
