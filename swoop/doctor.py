@@ -35,7 +35,7 @@ def _gi_version(namespace: str, version: str) -> bool:
         return False
 
 
-def run_checks() -> tuple[list[Check], dict]:
+def run_checks(probe_claude: bool = False) -> tuple[list[Check], dict]:
     distro = detect_distro()
     env = probe_env()
     portal = portal_available(env)
@@ -146,6 +146,16 @@ def run_checks() -> tuple[list[Check], dict]:
             f"{spec} — key: {key_source(spec.vendor)}")
     except Exception as exc:
         add("provider", False, str(exc))
+    from .providers import claude_session_status
+    session = claude_session_status(probe=probe_claude)
+    checks.append(Check(
+        "claude session", session.state == "ready",
+        (f"{session.version} — " if session.version else "")
+        + session.detail
+        + " (optional: only needed for claude-session models)",
+        "" if session.state == "ready" else
+        "install Claude Code, run `claude`, log in once, then set "
+        "the model to claude-session:sonnet — no API key needed"))
     add("init", True,
         "systemd user session present (optional unit available)"
         if has_systemd_user() else
@@ -161,7 +171,7 @@ def run_checks() -> tuple[list[Check], dict]:
 
 
 def doctor_text() -> str:
-    checks, info = run_checks()
+    checks, info = run_checks(probe_claude=True)
     lines = [f"Swoop {__version__} doctor — Talk, it clicks.", ""]
     for check in checks:
         mark = "ok  " if check.ok else "MISS"

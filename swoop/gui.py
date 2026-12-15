@@ -318,7 +318,8 @@ def _main_gtk4() -> int:
             self.provider = Gtk.Entry(text=settings.provider)
             box.append(self.provider)
             box.append(Gtk.Label(
-                label="API key (stored in the keyring, never in a file)",
+                label="API key (stored in the keyring, never in a file; "
+                      "not needed for claude-session models)",
                 xalign=0))
             self.key_entry = Gtk.PasswordEntry()
             self.key_entry.set_show_peek_icon(True)
@@ -410,6 +411,12 @@ def _main_gtk4() -> int:
         def _save_key(self) -> None:
             key = self.key_entry.get_text().strip()
             vendor = self.provider.get_text().split(":", 1)[0].strip()
+            if vendor == "claude-session":
+                self.key_entry.set_text("")
+                self._append_log(
+                    "no API key needed: claude-session uses your "
+                    "Claude Code login (run `claude` once to log in)")
+                return
             if key and vendor and store_key(vendor, key):
                 self.key_entry.set_text("")
                 self._append_log(f"key saved to keyring for {vendor}")

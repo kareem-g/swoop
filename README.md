@@ -41,7 +41,7 @@ with dry-run as the default everywhere.
 ## Try it in 60 seconds
 
 ```sh
-tar xzf swoop-0.1.0.tar.gz && cd swoop-0.1.0
+tar xzf swoop-0.2.0.tar.gz && cd swoop-0.2.0
 ./install.sh          # user-local, no elevated rights, Python 3.11+
 swoop doctor          # what works here + fix commands for the rest
 swoop demo            # scripted offline dry-run — no key, no network
@@ -90,7 +90,8 @@ streamed responses.
 | Vendor | Example | Key |
 | --- | --- | --- |
 | `openai` | `openai:gpt-5-mini` | `OPENAI_API_KEY` |
-| `anthropic` | `anthropic:sonnet-latest` | `ANTHROPIC_API_KEY` |
+| `anthropic` | `anthropic:claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
+| `claude-session` | `claude-session:sonnet` | none — your Claude login |
 | `gemini` | `gemini:gemini-2.5-flash` | `GEMINI_API_KEY` |
 | `openrouter` | `openrouter:openai/gpt-5-mini` | `OPENROUTER_API_KEY` |
 | `ollama` | `ollama:qwen2.5vl` | local, none |
@@ -101,7 +102,28 @@ streamed responses.
 
 Base URLs override per vendor, e.g. `SWOOP_OLLAMA_BASE_URL`.
 `--decider vendor:model` picks a separate (usually faster) model for
-the decision checks. Voice transcription uses a local whisper.cpp /
+the decision checks.
+
+### Link Claude with your session (no API key)
+
+Already paying for Claude? Use that login instead of an API key:
+
+1. Install Claude Code if you have not already:
+   `curl -fsSL https://claude.ai/install.sh | bash`
+2. Run `claude` in a terminal and log in once.
+3. In Swoop, set the model to `claude-session:sonnet` (or
+   `claude-session:haiku` for faster replies, `claude-session:opus`
+   for the big one). No API key field to fill in.
+
+Swoop runs the official Claude Code CLI as a subprocess and streams
+its replies; the CLI owns your login session — Swoop never reads,
+copies, or stores any session secret. Usage counts against your
+Claude plan limits. `swoop doctor` shows whether the session is
+ready, missing, or logged out. The API-key route still works too:
+`anthropic:claude-sonnet-5-5` or `anthropic:claude-haiku-5-5` with
+`ANTHROPIC_API_KEY`. Session models can also be the decider
+(`--decider claude-session:haiku`), though each check is a CLI call,
+so a small API/local decider is snappier. Voice transcription uses a local whisper.cpp /
 faster-whisper when present, else an OpenAI-compatible transcription
 endpoint (`SWOOP_STT_BASE_URL`).
 

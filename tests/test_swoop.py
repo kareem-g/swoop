@@ -452,5 +452,143 @@ class DemoAgentTest(unittest.TestCase):
         self.assertIn("command", events)
 
 
+FAKE_CLAUDE = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_CLAUDE_MODE", "ready")
+log = os.environ.get("FAKE_CLAUDE_LOG", "")
+def note(**kw):
+    if log:
+        with open(log, "a") as fh:
+            fh.write(json.dumps(kw) + "\n")
+if args == ["--version"]:
+    print("9.9.9 (Claude Code)"); raise SystemExit(0)
+if args == ["auth", "status"]:
+    if mode == "old":
+        print("error: unknown command 'auth'", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps({"loggedIn": mode == "ready",
+                      "subscriptionType": "pro",
+                      "email": "should-not-surface@example.com"}))
+    raise SystemExit(0)
+# planner call: record argv/env/frame, then stream partial deltas
+prompt = sys.stdin.read()
+note(argv=args, prompt_has_frame="frame.png" in prompt,
+     frame_exists=os.path.exists("frame.png"),
+     frame_mode=oct(os.stat("frame.png").st_mode & 0o777)
+     if os.path.exists("frame.png") else "",
+     cwd=os.getcwd(),
+     api_key_in_env="ANTHROPIC_API_KEY" in os.environ)
+if mode == "logged-out":
+    print(json.dumps({"type": "result", "is_error": True,
+                      "result": "Not logged in. Please run /login"}))
+    raise SystemExit(1)
+if mode == "limit":
+    print(json.dumps({"type": "result", "is_error": True,
+                      "result": "Usage limit reached"}))
+    raise SystemExit(1)
+for chunk in ['say "on it"\ncli', 'ck 10 20\n', 'done "finished"\n']:
+    print(json.dumps({"type": "stream_event", "event": {
+        "type": "content_block_delta",
+        "delta": {"type": "text_delta", "text": chunk}}}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [
+    {"type": "text", "text": 'say "on it"\nclick 10 20\ndone "finished"\n'}]}}))
+print(json.dumps({"type": "result", "is_error": False,
+                  "result": 'say "on it"\nclick 10 20\ndone "finished"'}))
+'''
+
+
+class ClaudeSessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="swoop-fake-claude-")
+        self.cli = os.path.join(self.tmp, "claude")
+        Path(self.cli).write_text(FAKE_CLAUDE)
+        os.chmod(self.cli, 0o755)
+        self.log = os.path.join(self.tmp, "log.jsonl")
+        self._env = {k: os.environ.get(k) for k in
+                     ("SWOOP_CLAUDE_CLI", "FAKE_CLAUDE_MODE",
+                      "FAKE_CLAUDE_LOG", "ANTHROPIC_API_KEY")}
+        os.environ["SWOOP_CLAUDE_CLI"] = self.cli
+        os.environ["FAKE_CLAUDE_LOG"] = self.log
+        os.environ["FAKE_CLAUDE_MODE"] = "ready"
+        os.environ["ANTHROPIC_API_KEY"] = "test-key-must-not-pass"
+
+    def tearDown(self):
+        for key, value in self._env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _log_entries(self):
+        return [json.loads(line)
+                for line in Path(self.log).read_text().splitlines()]
+
+    def test_alias_mapping(self):
+        self.assertEqual(providers.session_model("sonnet"), "sonnet")
+        self.assertEqual(providers.session_model("HAIKU"), "haiku")
+        self.assertEqual(providers.session_model("opus"), "opus")
+        self.assertEqual(providers.session_model(""), "sonnet")
+        self.assertEqual(providers.session_model("claude-sonnet-5-5"),
+                         "claude-sonnet-5-5")
+        spec = providers.ProviderSpec.parse("claude-session:haiku")
+        self.assertEqual(spec.vendor, "claude-session")
+
+    def test_stream_dispatch_and_frame_cleanup(self):
+        provider = providers.Provider(
+            providers.ProviderSpec.parse("claude-session:haiku"))
+        self.assertEqual(provider.key, "")   # no key lookup for session
+        text = "".join(provider.stream(providers.Turn(
+            system="sys", user_text="User request: click it",
+            image_png=b"\x89PNG fake frame")))
+        # Partials dispatched once; full assistant/result not duplicated.
+        self.assertEqual(text.count("click 10 20"), 1)
+        self.assertIn('done "finished"', text)
+        entry = self._log_entries()[-1]
+        self.assertIn("--model", entry["argv"])
+        self.assertEqual(entry["argv"][entry["argv"].index("--model") + 1],
+                         "haiku")
+        self.assertIn("stream-json", entry["argv"])
+        self.assertTrue(entry["prompt_has_frame"])
+        self.assertTrue(entry["frame_exists"])
+        self.assertEqual(entry["frame_mode"], "0o600")
+        self.assertFalse(entry["api_key_in_env"])  # session, not key
+        # Temp frame dir deleted after the turn.
+        self.assertFalse(os.path.exists(entry["cwd"]))
+
+    def test_status_states(self):
+        ready = providers.claude_session_status()
+        self.assertEqual(ready.state, "ready")
+        self.assertEqual(ready.plan, "pro")
+        self.assertNotIn("example.com", ready.detail)
+        os.environ["FAKE_CLAUDE_MODE"] = "logged-out"
+        self.assertEqual(providers.claude_session_status().state,
+                         "logged-out")
+        os.environ["FAKE_CLAUDE_MODE"] = "old"
+        self.assertEqual(providers.claude_session_status().state,
+                         "unknown")
+        missing = providers.claude_session_status(cli="")
+        self.assertEqual(missing.state, "missing")
+        self.assertIn("claude-session:sonnet", missing.detail)
+
+    def test_plain_errors(self):
+        for mode, needle in (("logged-out", "not logged in"),
+                             ("limit", "plan limit")):
+            os.environ["FAKE_CLAUDE_MODE"] = mode
+            provider = providers.Provider(
+                providers.ProviderSpec.parse("claude-session:sonnet"))
+            with self.assertRaises(providers.ProviderError) as ctx:
+                "".join(provider.stream(providers.Turn(
+                    system="s", user_text="u")))
+            self.assertIn(needle, str(ctx.exception))
+
+    def test_decider_via_session(self):
+        # complete() path (decider) goes through the same CLI stream.
+        provider = providers.Provider(
+            providers.ProviderSpec.parse("claude-session:haiku"))
+        raw = provider.complete("sys", "question?")
+        self.assertIn("click 10 20", raw)
+
+
 if __name__ == "__main__":
     unittest.main()

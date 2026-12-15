@@ -400,6 +400,12 @@ def build_agent(settings: Settings, mode: str, confirm: ConfirmFn,
     decider_provider = (Provider(ProviderSpec.parse(decider_spec_text))
                         if decider_spec_text else provider)
     decider = Decider(decider_provider)
+    control = control or StopControl()
+    # Esc-Esc must kill a session CLI subprocess mid-turn, not just
+    # stop consuming its output.
+    provider.set_stop_check(lambda: control.stopped)
+    if decider_provider is not provider:
+        decider_provider.set_stop_check(lambda: control.stopped)
     executor = Executor(mode=mode, backend=choice.input,
                         target_app=settings.target_app)
     screen = None

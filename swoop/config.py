@@ -23,7 +23,7 @@ ENV_KEYS = {
     "vllm": "VLLM_API_KEY",
     "openai-compatible": "SWOOP_COMPAT_API_KEY",
 }
-LOCAL_VENDORS = {"ollama", "lmstudio", "vllm", "demo"}
+LOCAL_VENDORS = {"ollama", "lmstudio", "vllm", "demo", "claude-session"}
 
 
 def config_dir() -> Path:
@@ -106,6 +106,8 @@ def store_key(vendor: str, key: str) -> bool:
 
 
 def key_source(vendor: str) -> str:
+    if vendor == "claude-session":
+        return "not needed (Claude login via Claude Code CLI)"
     env_name = ENV_KEYS.get(vendor, "")
     if env_name and os.environ.get(env_name):
         return f"environment ({env_name})"
