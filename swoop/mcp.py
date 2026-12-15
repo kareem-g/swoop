@@ -167,6 +167,16 @@ class SwoopMCP:
         choice = choose_backends(env, capture_pref=self.settings.capture_backend)
         executor = Executor(mode=mode, backend=choice.input,
                             target_app=self.settings.target_app)
+        if cmd.verb == "wait" and mode != "dry-run" \
+                and choice.capture != "none":
+            from .screen import Screen
+            executor.screen = Screen(
+                choice.capture,
+                exclude_apps=self.settings.exclude_apps)
+            try:
+                executor.screen.capture()   # baseline for the diff
+            except Exception:
+                executor.screen = None
         result = executor.execute(cmd)
         return {"ok": result.ok, "detail": result.detail,
                 "injected": result.injected}
@@ -214,7 +224,7 @@ class SwoopMCP:
                     "protocolVersion": params.get(
                         "protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "swoop", "version": "0.2.2"}}
+                    "serverInfo": {"name": "swoop", "version": "0.2.3"}}
             elif method == "notifications/initialized":
                 return None
             elif method == "tools/list":

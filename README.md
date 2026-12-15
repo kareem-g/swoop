@@ -41,7 +41,7 @@ with dry-run as the default everywhere.
 ## Try it in 60 seconds
 
 ```sh
-tar xzf swoop-0.2.2.tar.gz && cd swoop-0.2.2
+tar xzf swoop-0.2.3.tar.gz && cd swoop-0.2.3
 ./install.sh          # user-local, no elevated rights, Python 3.11+
 swoop doctor          # what works here + fix commands for the rest
 swoop demo            # scripted offline dry-run — no key, no network
@@ -161,7 +161,7 @@ scroll X Y DX DY
 type "text to type"      (\n inside the quotes = new line)
 press KEY  |  press ctrl+l
 hold KEY | release KEY | hold mouse | release mouse
-wait MS
+wait MS                (up to MS; returns early when screen changes)
 inspect X Y W H          zoomed crop next turn
 say "..."                tell the user
 note "..."               remember for later turns

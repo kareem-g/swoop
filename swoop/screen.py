@@ -178,7 +178,7 @@ def capture_permission_status(backend: str) -> tuple[bool, str]:
     return True, f"permanent \u2713 ({backend})"
 
 
-def _gst_grab_node(node_id: int) -> bytes:
+def _gst_grab_node(node_id: int, thumb: bool = False) -> bytes:
     """One PNG frame from a PipeWire node via gst-launch pipewiresrc."""
     # A stray DISPLAY (SSH sessions often export :0 without X auth)
     # makes gst-launch fail with X authorization noise; PipeWire
@@ -188,11 +188,19 @@ def _gst_grab_node(node_id: int) -> bytes:
     for attempt in range(3):
         with tempfile.TemporaryDirectory(prefix="swoop-") as tmp:
             path = Path(tmp) / "frame.png"
+            pipeline = ["gst-launch-1.0", "-q", "pipewiresrc",
+                        f"path={int(node_id)}", "num-buffers=1", "!",
+                        "videoconvert", "!"]
+            if thumb:
+                # Scale in-pipeline: a 64x36 PNG encodes/transfers
+                # far faster than a full monitor frame -- this is
+                # what makes smart waits near-instant.
+                pipeline += ["videoscale", "!",
+                             "video/x-raw,width=64,height=36", "!"]
+            pipeline += ["pngenc", "!", "filesink",
+                         f"location={path}"]
             proc = subprocess.run(
-                ["gst-launch-1.0", "-q", "pipewiresrc",
-                 f"path={int(node_id)}", "num-buffers=1", "!",
-                 "videoconvert", "!", "pngenc", "!", "filesink",
-                 f"location={path}"],
+                pipeline,
                 capture_output=True, text=True, timeout=20, env=env)
             if proc.returncode == 0 and path.exists() \
                     and path.stat().st_size > 0:
@@ -232,6 +240,36 @@ def _composite(parts: list) -> bytes:
     canvas.save(out, format="PNG", compress_level=1)
     return out.getvalue()
 
+
+
+def _thumb_composite(streams: list) -> bytes:
+    """64x36 thumbnail of the whole desktop from per-monitor thumbs.
+
+    Grabs monitors in parallel, scaled in the gst pipeline, and
+    pastes them proportionally -- comparable to _thumb(full frame).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, len(streams))) as pool:
+        pngs = list(pool.map(
+            lambda st: _gst_grab_node(st[0], thumb=True), streams))
+    if len(streams) == 1:
+        return pngs[0]
+    from PIL import Image
+    min_x = min(st[1] for st in streams)
+    min_y = min(st[2] for st in streams)
+    total_w = max(st[1] + st[3] for st in streams) - min_x
+    total_h = max(st[2] + st[4] for st in streams) - min_y
+    canvas = Image.new("RGB", (64, 36), (10, 10, 15))
+    for (_node, x, y, w, h), png in zip(streams, pngs):
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        tw = max(1, round(w * 64 / total_w))
+        th = max(1, round(h * 36 / total_h))
+        canvas.paste(img.resize((tw, th)),
+                     (round((x - min_x) * 64 / total_w),
+                      round((y - min_y) * 36 / total_h)))
+    out = io.BytesIO()
+    canvas.save(out, format="PNG", compress_level=1)
+    return out.getvalue()
 
 class _MutterCapture:
     """GNOME Mutter ScreenCast session, kept for the process lifetime.
@@ -343,6 +381,10 @@ class _MutterCapture:
             raise
         except Exception as exc:
             raise CaptureError(f"mutter capture failed: {exc}") from exc
+
+    def grab_thumb(self) -> bytes:
+        self._ensure()
+        return _thumb_composite(self._streams)
 
 
 class _PortalCapture:
@@ -499,6 +541,10 @@ class _PortalCapture:
                     raise
         raise CaptureError(str(last) if last else "portal capture failed")
 
+    def grab_thumb(self) -> bytes:
+        self._ensure()
+        return _thumb_composite(self._streams)
+
 
 
 class Screen:
@@ -569,12 +615,15 @@ class Screen:
         self._last_hash = digest
         return frame
 
-    def wait_changed(self, timeout_s: float = 0.9) -> bool:
+    def wait_changed(self, timeout_s: float = 0.9,
+                     patient: bool = False) -> bool:
         """Wait until the screen visibly changes, fast path.
 
         Polls raw grabs reduced straight to a 64x36 thumbnail -- no
         full downscale/PNG-encode per poll -- and returns as soon as
-        the thumbnail moves. Used for the post-action feedback clock.
+        the thumbnail moves. Used for the post-action feedback clock;
+        patient=True (smart `wait`) polls until the full deadline
+        instead of giving up after one slow unchanged grab.
         """
         started = time.monotonic()
         baseline = None
@@ -583,7 +632,7 @@ class Screen:
         deadline = time.monotonic() + timeout_s
         while True:
             try:
-                thumb = self._thumb(self._grab())
+                thumb = self._thumb(self._grab_thumb())
             except Exception:
                 return False
             if thumb is None:
@@ -599,7 +648,8 @@ class Screen:
             # A portal grab alone can take ~0.8s; one unchanged grab
             # that long after the action is verdict enough. Polling
             # again just doubles the feedback clock.
-            if time.monotonic() - started >= min(timeout_s, 0.5):
+            if not patient and \
+                    time.monotonic() - started >= min(timeout_s, 0.5):
                 return False
             if time.monotonic() >= deadline:
                 return False
@@ -705,6 +755,18 @@ class Screen:
 
     def _grab_portal(self) -> bytes:
         return self._portal.grab()
+
+    def _grab_thumb(self) -> bytes:
+        """Fast thumbnail grab for change polling (smart waits).
+
+        Only when a PipeWire session already exists (a full capture
+        established it); otherwise the plain grab.
+        """
+        if self.backend == "mutter" and self._mutter._streams:
+            return self._mutter.grab_thumb()
+        if self.backend == "portal" and self._portal._streams:
+            return self._portal.grab_thumb()
+        return self._grab()
 
 
 def active_app_title() -> str:

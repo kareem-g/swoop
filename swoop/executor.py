@@ -88,6 +88,7 @@ class Executor:
     frame_origin: tuple = (0, 0)  # desktop coords of frame top-left
     elements: list = field(default_factory=list)
     on_point: object = None     # callable(x, y, verb) for the companion
+    screen: object = None       # Screen for smart waits (wait_changed)
     _held_keys: set = field(default_factory=set)
     _held_mouse: bool = False
     last_point: tuple | None = None
@@ -127,9 +128,7 @@ class Executor:
                     "task_done", "inspect"):
             return ExecResult(True, cmd.describe())
         if verb == "wait":
-            if self.mode != "dry-run":
-                time.sleep(min(cmd.args[0], 5000) / 1000)
-            return ExecResult(True, f"waited {cmd.args[0]}ms")
+            return ExecResult(True, self._smart_wait(int(cmd.args[0])))
         if cmd.point is not None and self.on_point is not None:
             try:
                 self.on_point(*self.map_point(*cmd.point), verb)
@@ -146,6 +145,52 @@ class Executor:
         if self.mode == "background":
             return self._execute_background(cmd)
         return self._execute_drive(cmd)
+
+    def _smart_wait(self, ms: int) -> str:
+        """Wait UP TO ms, returning early when the screen changes.
+
+        `wait 1500` after opening an app used to sleep the full
+        1500ms even when the window appeared in 300ms. Now the cap
+        is a deadline: poll the thumbnail diff (baseline = the
+        screenshot the planner saw this turn, so an app that has
+        already appeared counts as changed), then a short settle so
+        the next screenshot is not mid-animation. A floor avoids
+        busy-looping on instant diffs (cursor blink, clock); the
+        floor/settle are ~50ms each, so a responsive app costs
+        roughly one thumbnail grab, not the cap.
+        """
+        cap_ms = max(0, min(int(ms), 5000))
+        if self.mode == "dry-run":
+            return f"waited 0ms (dry-run, cap {cap_ms}ms)"
+        started = time.monotonic()
+        floor_ms = min(50, cap_ms)
+        if floor_ms:
+            time.sleep(floor_ms / 1000)
+        changed = False
+        reason = "timeout"
+        screen = self.screen
+        if screen is not None and cap_ms > floor_ms:
+            remaining_s = (cap_ms - floor_ms) / 1000
+            try:
+                try:
+                    changed = bool(screen.wait_changed(
+                        timeout_s=remaining_s, patient=True))
+                except TypeError:
+                    changed = bool(screen.wait_changed(
+                        timeout_s=remaining_s))
+            except Exception:
+                changed = False
+            if changed:
+                reason = "screen changed"
+                time.sleep(0.05)  # settle, not mid-animation
+        elif screen is None:
+            # No capture to watch: fall back to the plain sleep.
+            reason = "timeout, no capture"
+            remaining_ms = cap_ms - (time.monotonic() - started) * 1000
+            if remaining_ms > 0:
+                time.sleep(remaining_ms / 1000)
+        actual_ms = round((time.monotonic() - started) * 1000)
+        return f"waited {actual_ms}ms ({reason}, cap {cap_ms}ms)"
 
     def _launch_app(self, name: str) -> str:
         """Launch a desktop app by (fuzzy) display name or desktop id.

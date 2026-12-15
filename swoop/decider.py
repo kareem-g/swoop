@@ -48,15 +48,27 @@ _RISKY = re.compile(
     r"\b(send|delete|buy|purchase|pay|checkout|submit|publish|erase|"
     r"transfer|withdraw|discard)\b", re.IGNORECASE)
 BLOCKED_WORDS = re.compile(
-    r"\b(sign[- ]?in|log[- ]?in|verify your identity|verification|"
-    r"captcha|password|two[- ]factor|2fa|sms code|phone prompt|"
-    r"needs you|user action|payment confirmation|blocked)\b",
+    r"\b(verify your identity|identity verification|captcha|"
+    r"two[- ]factor|2fa|sms code|phone prompt|needs you|"
+    r"user action|payment confirmation|blocked|"
+    r"password (is )?(required|needed|prompt))\b",
+    re.IGNORECASE)
+# Mere "Sign in / Sign up buttons are showing" is a loaded page, not
+# a wall. Sign-in counts as blocked only with wall context.
+_SIGNIN_WALL = re.compile(
+    r"\b(sign[- ]?in|log[- ]?in)\b[^.]{0,60}"
+    r"\b(required|must|needed|redirect|verify|complete|continue|"
+    r"page|wall|prompt|before)\b"
+    r"|\b(redirected|must|required|needs?)\b[^.]{0,60}"
+    r"\b(sign[- ]?in|log[- ]?in)\b",
     re.IGNORECASE)
 
 
 def looks_blocked(text: str) -> bool:
     """Done summary says a human must act before anything can proceed."""
-    return bool(BLOCKED_WORDS.search(text or ""))
+    text = text or ""
+    return bool(BLOCKED_WORDS.search(text)
+                or _SIGNIN_WALL.search(text))
 
 
 _DONE_WORDS = re.compile(

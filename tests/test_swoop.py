@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import pathlib
 import unittest
 from pathlib import Path
 
@@ -750,6 +751,194 @@ class LiveTestFixesTest(unittest.TestCase):
         screen2._grab = lambda: next(seq)
         screen2.capture()
         self.assertTrue(screen2.wait_changed(timeout_s=2.0))
+
+
+class SmartWaitTest(unittest.TestCase):
+    """wait MS is a cap: return early when the screen changes."""
+
+    def _executor(self, mode="drive", change_after=0.1):
+        import time as _time
+        from swoop.executor import Executor
+
+        class FakeScreen:
+            def wait_changed(self, timeout_s=0.9, patient=False):
+                if change_after is None or change_after > timeout_s:
+                    _time.sleep(timeout_s)
+                    return False
+                _time.sleep(change_after)
+                return True
+
+        ex = Executor(mode=mode, backend="mutter")
+        ex.screen = FakeScreen()
+        return ex
+
+    def _timed_wait(self, ex, ms):
+        import time as _time
+        from swoop import grammar
+        started = _time.monotonic()
+        result = ex.execute(grammar.parse_line(f"wait {ms}"))
+        return result, _time.monotonic() - started
+
+    def test_wait_returns_early_on_change(self):
+        result, elapsed = self._timed_wait(
+            self._executor(change_after=0.1), 1500)
+        self.assertTrue(result.ok)
+        self.assertLess(elapsed, 0.9)          # not the full 1500ms
+        self.assertIn("screen changed", result.detail)
+        self.assertIn("cap 1500ms", result.detail)
+
+    def test_wait_full_cap_when_no_change(self):
+        result, elapsed = self._timed_wait(
+            self._executor(change_after=None), 600)
+        self.assertGreaterEqual(elapsed, 0.55)
+        self.assertLess(elapsed, 1.2)
+        self.assertIn("timeout", result.detail)
+
+    def test_wait_floor_and_settle_respected(self):
+        # Instant change: ~50ms floor + ~50ms settle, near-instant.
+        _result, elapsed = self._timed_wait(
+            self._executor(change_after=0), 1500)
+        self.assertGreaterEqual(elapsed, 0.08)
+        self.assertLess(elapsed, 0.5)
+
+    def test_wait_dry_run_does_not_sleep(self):
+        result, elapsed = self._timed_wait(
+            self._executor(mode="dry-run", change_after=None), 1500)
+        self.assertLess(elapsed, 0.1)
+        self.assertIn("dry-run", result.detail)
+
+    def test_wait_background_also_smart(self):
+        result, elapsed = self._timed_wait(
+            self._executor(mode="background", change_after=0.1), 1500)
+        self.assertLess(elapsed, 0.9)
+        self.assertIn("screen changed", result.detail)
+
+    def test_wait_without_capture_falls_back_to_sleep(self):
+        from swoop.executor import Executor
+        ex = Executor(mode="drive", backend="mutter")
+        result, elapsed = self._timed_wait(ex, 300)
+        self.assertGreaterEqual(elapsed, 0.28)
+        self.assertIn("no capture", result.detail)
+
+    def test_wait_changed_patient_polls_past_early_verdict(self):
+        import time as _time
+        from swoop.screen import Screen, synthetic_frame, _blank_png
+        frames = [synthetic_frame(1280, 720).png,
+                  _blank_png(1280, 720)]
+        screen = Screen("portal")
+        seq = iter([frames[0], frames[0], frames[0], frames[1]])
+
+        def slow_grab():
+            _time.sleep(0.3)
+            return next(seq)
+
+        screen._grab = slow_grab
+        screen.capture()               # baseline (slow grab 1)
+        # Grabs 2-3 unchanged (~0.6s: past the 0.5s early verdict),
+        # grab 4 changed. Non-patient would give up; patient must not.
+        self.assertTrue(screen.wait_changed(timeout_s=2.0,
+                                            patient=True))
+
+
+class SessionRetryLockTest(unittest.TestCase):
+    """Transient code-1/no-message: one retry; calls serialize."""
+
+    def _fake_cli(self, tmp, fail_first=True):
+        import os, stat
+        script = pathlib.Path(tmp) / "claude"
+        counter = pathlib.Path(tmp) / "count"
+        script.write_text(
+            "#!/bin/sh\n"
+            "cat > /dev/null\n"
+            f"n=$(cat {counter} 2>/dev/null || echo 0)\n"
+            f"n=$((n+1)); echo $n > {counter}\n"
+            + ("if [ $n -eq 1 ]; then exit 1; fi\n" if fail_first
+               else "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\n"
+                    "exit 1\n")
+            + "echo '{\"type\":\"stream_event\",\"event\":{\"type\":"
+              "\"content_block_delta\",\"delta\":{\"type\":"
+              "\"text_delta\",\"text\":\"say \\\"hi\\\"\\n\"}}}'\n"
+            "echo '{\"type\":\"result\",\"is_error\":false,"
+            "\"result\":\"say \\\"hi\\\"\"}'\n")
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        return str(script), counter
+
+    def _provider(self, tmp, cli):
+        import os
+        os.environ["SWOOP_CLAUDE_CLI"] = cli
+        os.environ["XDG_STATE_HOME"] = tmp
+        from swoop.providers import Provider, ProviderSpec
+        return Provider(ProviderSpec.parse("claude-session:haiku"))
+
+    def test_transient_failure_retries_once_and_succeeds(self):
+        import os, tempfile
+        from swoop.providers import Turn
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, counter = self._fake_cli(tmp, fail_first=True)
+            provider = self._provider(tmp, cli)
+            statuses = []
+            provider.set_status_callback(statuses.append)
+            try:
+                text = "".join(provider.stream(
+                    Turn(system="s", user_text="hi")))
+            finally:
+                os.environ.pop("SWOOP_CLAUDE_CLI", None)
+                os.environ.pop("XDG_STATE_HOME", None)
+            self.assertIn("hi", text)
+            self.assertEqual(counter.read_text().strip(), "2")
+            self.assertTrue(any("retrying" in t for t in statuses))
+
+    def test_failure_detail_keeps_last_events(self):
+        import os, tempfile
+        from swoop.providers import Turn, ProviderError
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, counter = self._fake_cli(tmp, fail_first=False)
+            provider = self._provider(tmp, cli)
+            try:
+                with self.assertRaises(ProviderError) as ctx:
+                    "".join(provider.stream(
+                        Turn(system="s", user_text="hi")))
+            finally:
+                os.environ.pop("SWOOP_CLAUDE_CLI", None)
+                os.environ.pop("XDG_STATE_HOME", None)
+            self.assertIn("last events: system:init", str(ctx.exception))
+            self.assertEqual(counter.read_text().strip(), "2")  # retried
+
+    def test_session_lock_serializes(self):
+        import os, tempfile, threading, time
+        from swoop.providers import _acquire_session_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["XDG_STATE_HOME"] = tmp
+            try:
+                first = _acquire_session_lock()
+                self.assertIsNotNone(first)
+                got = []
+                statuses = []
+                thread = threading.Thread(
+                    target=lambda: got.append(
+                        _acquire_session_lock(status=statuses.append)))
+                thread.start()
+                time.sleep(0.4)
+                self.assertEqual(got, [])          # still queued
+                first.close()
+                thread.join(timeout=5)
+                self.assertEqual(len(got), 1)      # then it proceeds
+                self.assertTrue(any("waiting" in t for t in statuses))
+                got[0].close()
+            finally:
+                os.environ.pop("XDG_STATE_HOME", None)
+
+
+class BlockedWordsTest(unittest.TestCase):
+    def test_signin_buttons_are_not_blocked(self):
+        from swoop.decider import looks_blocked
+        self.assertFalse(looks_blocked(
+            "github.com is loading. The GitHub header and the "
+            "Sign in / Sign up buttons are showing."))
+        self.assertTrue(looks_blocked(
+            "redirected to a Google sign-in page; verify your "
+            "identity to continue"))
+        self.assertTrue(looks_blocked("captcha needs you"))
 
 
 class ProviderCatalogTest(unittest.TestCase):

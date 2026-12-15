@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from .config import get_key
+from .config import get_key, state_dir
 from .safety import scrub
 
 DEFAULT_BASE = {
@@ -361,8 +361,8 @@ def session_prompt(turn: Turn, frame_name: str = "") -> str:
     if frame_name:
         parts.append(
             f"The current screenshot is saved as ./{frame_name} in the "
-            "working directory. View it with the Read tool before "
-            "answering. Coordinates in your commands are pixels of "
+            "working directory. View it with the Read tool exactly "
+            "once before answering. Coordinates in your commands are pixels of "
             "that image.")
     parts.append(
         "Reply with ONLY command lines, one per line, exactly as the "
@@ -383,7 +383,11 @@ def session_argv(cli: str, spec: ProviderSpec, system: str) -> list[str]:
             "--disallowedTools",
             "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task",
             "--strict-mcp-config",
-            "--max-turns", "4"]
+            # Read(frame) + answer is 2 turns; a re-read or a
+            # correction round must not exhaust the budget: hitting
+            # the cap exits 1 with empty stderr/result -- the
+            # recurring "code 1 and no message" failure.
+            "--max-turns", "10"]
 
 
 def session_delta(event: dict) -> tuple[str, bool]:
@@ -431,6 +435,41 @@ def plain_session_error(raw: str) -> str:
     return f"Claude session call failed. {detail}".strip()
 
 
+def _acquire_session_lock(stop_check=None, status=None):
+    """Cross-process lock serializing Claude Code CLI invocations.
+
+    GUI brain and CLI runs are separate processes; concurrent
+    `claude -p` calls collide (shared session/config state) and one
+    dies with exit code 1 and no message -- the recurring failure
+    users saw. Queue instead: flock a state-dir file, plain status
+    while waiting. Returns the open lock file (close to release),
+    or None where flock is unavailable.
+    """
+    try:
+        import fcntl
+    except Exception:
+        return None
+    try:
+        directory = state_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = open(directory / "claude-session.lock", "a+")
+    except Exception:
+        return None
+    waited = False
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if stop_check is not None and stop_check():
+                handle.close()
+                return None
+            if not waited and status is not None:
+                status("waiting for the previous Claude call to finish…")
+                waited = True
+            time.sleep(0.25)
+
+
 class Provider:
     def __init__(self, spec: ProviderSpec, key: str | None = None) -> None:
         self.spec = spec
@@ -441,11 +480,25 @@ class Provider:
         self._demo_turn = 0
         self.last_transport_ms = 0.0
         self._stop_check = None
+        self._on_status = None
         self._proc: subprocess.Popen | None = None
+        self._session_events: list[str] = []
+        self._session_transient = False
 
     def set_stop_check(self, check) -> None:
         """check() -> True means stop now (Esc-Esc); kills the CLI."""
         self._stop_check = check
+
+    def set_status_callback(self, callback) -> None:
+        """callback(text): plain progress (queueing / retrying)."""
+        self._on_status = callback
+
+    def _status(self, text: str) -> None:
+        if self._on_status is not None:
+            try:
+                self._on_status(text)
+            except Exception:
+                pass
 
     def stop(self) -> None:
         proc = self._proc
@@ -491,6 +544,25 @@ class Provider:
             yield "\n"
 
     def _session_stream(self, turn: Turn) -> Iterator[str]:
+        """One session turn, with ONE automatic retry on the
+        transient code-1/no-message failure (concurrent CLI calls
+        colliding). Never retries after text was yielded -- that
+        would duplicate commands already dispatched."""
+        for attempt in (1, 2):
+            self._session_transient = False
+            try:
+                yield from self._session_stream_once(turn)
+                return
+            except ProviderError:
+                if attempt == 1 and self._session_transient and \
+                        not getattr(self, "_session_yielded", False):
+                    self._status(
+                        "Claude session hiccup — retrying once…")
+                    time.sleep(2)
+                    continue
+                raise
+
+    def _session_stream_once(self, turn: Turn) -> Iterator[str]:
         cli = find_claude_cli()
         if not cli:
             raise ProviderError(
@@ -515,53 +587,72 @@ class Provider:
                    if k not in ("ANTHROPIC_API_KEY",
                                 "ANTHROPIC_AUTH_TOKEN")}
             stderr_path = Path(tmp) / "stderr.txt"
-            with open(stderr_path, "wb") as stderr_file:
-                proc = subprocess.Popen(
-                    session_argv(cli, self.spec, turn.system),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=stderr_file, cwd=tmp, env=env)
-                self._proc = proc
-                try:
-                    assert proc.stdin is not None
-                    assert proc.stdout is not None
-                    proc.stdin.write(prompt.encode())
-                    proc.stdin.close()
-                    yield from self._read_session(proc, started, timeout)
-                finally:
-                    if proc.poll() is None:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+            lock = _acquire_session_lock(self._stop_check,
+                                         self._status)
+            try:
+                yield from self._run_session_cli(
+                    cli, turn, tmp, prompt, env, stderr_path,
+                    started, timeout)
+            finally:
+                if lock is not None:
+                    lock.close()
+
+    def _run_session_cli(self, cli, turn, tmp, prompt, env,
+                         stderr_path, started, timeout):
+        with open(stderr_path, "wb") as stderr_file:
+            proc = subprocess.Popen(
+                session_argv(cli, self.spec, turn.system),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr_file, cwd=tmp, env=env)
+            self._proc = proc
+            try:
+                assert proc.stdin is not None
+                assert proc.stdout is not None
+                proc.stdin.write(prompt.encode())
+                proc.stdin.close()
+                yield from self._read_session(proc, started, timeout)
+            finally:
+                if proc.poll() is None:
                     try:
-                        proc.wait(timeout=5)
+                        proc.kill()
                     except Exception:
                         pass
-                    self._proc = None
-            if proc.returncode not in (0, None) and \
-                    not getattr(self, "_session_yielded", False):
-                raw = ""
                 try:
-                    raw = stderr_path.read_text(
-                        encoding="utf-8", errors="replace")
+                    proc.wait(timeout=5)
                 except Exception:
                     pass
-                detail = raw or getattr(self, "_session_error", "")
-                if not detail.strip():
-                    detail = (f"the Claude Code CLI exited with code "
-                              f"{proc.returncode} and no message "
-                              "(transient session failure; try again)")
-                raise ProviderError(plain_session_error(detail))
-            if getattr(self, "_session_error", "") and \
-                    not getattr(self, "_session_yielded", False):
-                raise ProviderError(plain_session_error(
-                    self._session_error))
+                self._proc = None
+        if proc.returncode not in (0, None) and \
+                not getattr(self, "_session_yielded", False):
+            raw = ""
+            try:
+                raw = stderr_path.read_text(
+                    encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+            detail = raw or getattr(self, "_session_error", "")
+            if not detail.strip():
+                # Code 1 + no message + no error event: the
+                # concurrent-invocation collision signature.
+                self._session_transient = proc.returncode == 1
+                events = ", ".join(
+                    getattr(self, "_session_events", [])[-5:])
+                detail = (f"the Claude Code CLI exited with code "
+                          f"{proc.returncode} and no message"
+                          + (f" (last events: {events})"
+                             if events else ""))
+            raise ProviderError(plain_session_error(detail))
+        if getattr(self, "_session_error", "") and \
+                not getattr(self, "_session_yielded", False):
+            raise ProviderError(plain_session_error(
+                self._session_error))
 
     def _read_session(self, proc: subprocess.Popen, started: float,
                       timeout: float) -> Iterator[str]:
         """Parse stream-json lines as they arrive; kill on stop/timeout."""
         self._session_yielded = False
         self._session_error = ""
+        self._session_events = []
         saw_partial = False
         buffer = b""
         fd = proc.stdout.fileno()  # type: ignore[union-attr]
@@ -610,6 +701,15 @@ class Provider:
             return "", saw_partial
         if not isinstance(event, dict):
             return "", saw_partial
+        summary = str(event.get("type") or "?")
+        if event.get("subtype"):
+            summary += ":" + str(event["subtype"])
+        if event.get("is_error"):
+            summary += ":error"
+        if event.get("api_error_status"):
+            summary += f":{event['api_error_status']}"
+        self._session_events.append(summary)
+        self._session_events = self._session_events[-20:]
         if event.get("type") == "result":
             if event.get("is_error"):
                 self._session_error = str(event.get("result") or

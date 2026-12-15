@@ -29,7 +29,14 @@ or say so instead of guessing. Never type passwords. Stop and ask
 for that exact action.
 
 To open an app that is not already open, use: open "App Name", then
-wait 1500, then look at the next screenshot. Never click a corner or
+wait 800, then look at the next screenshot. wait MS means wait UP TO
+MS milliseconds: it returns the moment the screen visibly changes
+(near-instant when the app responds), so 800 is a cap for app launch
+/ page load, not a fixed sleep. After in-app actions (click, press,
+type) wait 300 is plenty. To go to a website, press ctrl+l, type
+the URL with \n, then wait 800 once -- do not click around the page
+or wait repeatedly; if it has not loaded after two waits, act
+(ctrl+l and retype) or say what is blocking. Never click a corner or
 dock icon hoping for a launcher, and never search overview by typing
 (it opens files). NEVER type into an
 existing document or file: after opening an editor, ALWAYS press
@@ -86,6 +93,13 @@ class Agent:
         self.control = control
         self.confirm = confirm
         self.on_event = on_event or (lambda kind, payload: None)
+        # Session queueing/retrying shows in the thinking panel.
+        _status = lambda text: self._emit(  # noqa: E731
+            "state", state="thinking", summary=text)
+        for _p in (provider, getattr(decider, "provider", None)):
+            _setter = getattr(_p, "set_status_callback", None)
+            if _setter is not None:
+                _setter(_status)
         self.synthetic = synthetic
         self.state = AgentState()
         self._inspect_crop: bytes | None = None
@@ -199,8 +213,9 @@ class Agent:
             # Plain hand-over, never a traceback: the run log and the
             # UI both get the reason.
             self.state.summary = f"stopped: {exc}"
+            # One plain line only: state+summary. (Also emitting an
+            # "error" event made the GUI show the failure twice.)
             self._emit("state", state="error", summary=self.state.summary)
-            self._emit("error", command="", error=str(exc))
         finally:
             self.executor.release_all()
             log.finish(self.state.summary or "finished")
@@ -309,8 +324,10 @@ class Agent:
         if cmd is None:
             return False
         produced.append(cmd.raw)
+        # Repeat guard sees every command (wait-only turns looping
+        # must trip it too); action budget counts real actions only.
+        self._current_sequence.append(cmd.raw)
         if cmd.verb not in ("wait", "say", "note", "done", "inspect"):
-            self._current_sequence.append(cmd.raw)
             self._actions_done += 1
         timing = ActionTiming(command=cmd.raw, turn=turn_no,
                               observation_ms=observation_ms,
@@ -492,6 +509,7 @@ def build_agent(settings: Settings, mode: str, confirm: ConfirmFn,
     screen = None
     if not synthetic and choice.capture != "none":
         screen = Screen(choice.capture, exclude_apps=settings.exclude_apps)
+    executor.screen = screen   # smart waits watch for screen change
     return Agent(settings, provider, decider, executor, screen,
                  control or StopControl(), confirm, on_event,
                  synthetic=synthetic or screen is None)

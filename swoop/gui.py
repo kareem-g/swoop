@@ -68,7 +68,8 @@ class ThinkingPanel:
 
     def add_line(self, text: str) -> None:
         for line in str(text).splitlines():
-            if line.strip():
+            if line.strip() and (not self.lines
+                                 or self.lines[-1] != line):
                 self.lines.append(line)
         self.lines = self.lines[-self.max_lines:]
 

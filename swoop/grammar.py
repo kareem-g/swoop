@@ -9,7 +9,7 @@ Lines (coordinates are screenshot pixels):
   type "text"
   press KEY[+KEY...]
   hold KEY | release KEY | hold mouse | release mouse
-  wait MS
+  wait MS                (wait up to MS; returns early on change)
   inspect X Y W H
   say "..."
   done "..."
@@ -186,7 +186,7 @@ pixels in the screenshot you were given.
   press KEY  or  press ctrl+l  (keys: enter esc tab space backspace delete
               up down left right home end pageup pagedown f1..f12, letters)
   hold KEY | release KEY | hold mouse | release mouse
-  wait MS
+  wait MS                (wait up to MS; returns early on change)
   inspect X Y W H        (ask for a zoomed crop next turn)
   say "..."              (tell the user something)
   note "..."             (remember for later turns)
