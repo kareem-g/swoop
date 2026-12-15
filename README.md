@@ -6,6 +6,15 @@
 
 *A 10-second tour. The same clip as video: [assets/intro.mp4](assets/intro.mp4).*
 
+## Real run
+
+![Swoop real run](assets/demo.gif)
+
+*Real screen recording on Ubuntu/GNOME: an Evren `gemma-4-31b` vision
+planner opens Text Editor and makes a grocery list. Idle time trimmed
+and sped up; actions untouched. Full clip:
+[assets/demo.mp4](assets/demo.mp4).*
+
 Swoop is a Linux desktop voice+screen agent. You talk or type; Swoop
 watches the screen, a planner model streams back one command per line,
 and Swoop executes each line the moment it lands — under a safety gate,
