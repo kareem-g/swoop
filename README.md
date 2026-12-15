@@ -1,0 +1,206 @@
+# Swoop
+
+**Talk, it clicks.**
+
+![Swoop intro](assets/intro.gif)
+
+*A 10-second tour. The same clip as video: [assets/intro.mp4](assets/intro.mp4).*
+
+Swoop is a Linux desktop voice+screen agent. You talk or type; Swoop
+watches the screen, a planner model streams back one command per line,
+and Swoop executes each line the moment it lands — under a safety gate,
+with dry-run as the default everywhere.
+
+- **Voice or text in.** Hold Ctrl+Space (or the Talk button), say what
+  you want, watch the companion swoop to the target and act.
+- **Continuous screen sense.** Change-gated, downscaled, timestamped
+  frames; multi-display aware; excluded apps are blanked, never sent.
+- **Streamed execution.** Commands dispatch line-by-line while the
+  model is still writing the next one.
+- **Fast decision checks.** Typed yes/no/pick questions (for-me, done,
+  risky, stale) from any provider, with an offline heuristic fallback.
+- **Three modes.** Dry-run (plan only), Background (accessibility
+  actions inside the target app, pointer never moves), Drive (real
+  pointer/keyboard, separate opt-in).
+- **Any distro, any desktop.** GNOME/KDE/wlroots Wayland and X11 are
+  probed at runtime; missing pieces degrade gracefully and
+  `swoop doctor` prints the exact install command for your package
+  manager.
+- **No telemetry.** Keys come from the environment or your keyring,
+  never from files Swoop writes, and are scrubbed from errors.
+
+## Try it in 60 seconds
+
+```sh
+tar xzf swoop-0.1.0.tar.gz && cd swoop-0.1.0
+./install.sh          # user-local, no elevated rights, Python 3.11+
+swoop doctor          # what works here + fix commands for the rest
+swoop demo            # scripted offline dry-run — no key, no network
+swoop gui             # the desktop app
+```
+
+Then give it a model:
+
+```sh
+export OPENAI_API_KEY=...        # or save the key in the GUI keyring
+swoop run --dry-run --text "open the notes app and type my list" \
+    --provider openai:gpt-5-mini
+```
+
+Dry-run shows every planned command and injects nothing. When you trust
+it, enable **Allow Drive** in the GUI settings and use `--live`, or use
+`--background --target-app Notes` to act inside one app without moving
+the pointer.
+
+## Install per distro family
+
+The tarball + `./install.sh` route works everywhere with Python 3.11+.
+System pieces (GTK, portals, capture/input tools) come from your
+distro; `swoop doctor` names exactly what is missing. Typical sets:
+
+| Family | Command |
+| --- | --- |
+| Debian / Ubuntu | `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-atspi-2.0 xdg-desktop-portal libsecret-tools` |
+| Fedora / RHEL | `sudo dnf install python3-gobject gtk4 libadwaita at-spi2-core xdg-desktop-portal libsecret` |
+| Arch | `sudo pacman -S python-gobject gtk4 libadwaita at-spi2-core xdg-desktop-portal libsecret` |
+| openSUSE | `sudo zypper install python3-gobject gtk4 libadwaita-1-0 at-spi2-core xdg-desktop-portal libsecret-tools` |
+| Alpine | `sudo apk add py3-gobject3 gtk4.0 libadwaita at-spi2-core xdg-desktop-portal libsecret` |
+
+Also in `packaging/`: a Flatpak manifest (`si.minicode.swoop.yml`,
+portal-friendly permissions), `.deb` and `.rpm` build scripts/spec, an
+AppImage build script, and an optional systemd user unit for the brain
+(plain autostart entry works too; neither is required).
+
+Uninstall: `./uninstall.sh` (add `--purge` to also drop settings/logs).
+
+## Models
+
+Address models as `vendor:model`. No vendor SDKs — thin HTTP clients,
+streamed responses.
+
+| Vendor | Example | Key |
+| --- | --- | --- |
+| `openai` | `openai:gpt-5-mini` | `OPENAI_API_KEY` |
+| `anthropic` | `anthropic:sonnet-latest` | `ANTHROPIC_API_KEY` |
+| `gemini` | `gemini:gemini-2.5-flash` | `GEMINI_API_KEY` |
+| `openrouter` | `openrouter:openai/gpt-5-mini` | `OPENROUTER_API_KEY` |
+| `ollama` | `ollama:qwen2.5vl` | local, none |
+| `lmstudio` | `lmstudio:local-model` | local, none |
+| `vllm` | `vllm:Qwen/Qwen2.5-VL-7B` | local, none |
+| `openai-compatible` | `openai-compatible:my-model` | `SWOOP_COMPAT_API_KEY` |
+| `demo` | `demo:scripted` | offline scripted |
+
+Base URLs override per vendor, e.g. `SWOOP_OLLAMA_BASE_URL`.
+`--decider vendor:model` picks a separate (usually faster) model for
+the decision checks. Voice transcription uses a local whisper.cpp /
+faster-whisper when present, else an OpenAI-compatible transcription
+endpoint (`SWOOP_STT_BASE_URL`).
+
+## Command grammar
+
+The planner speaks one command per line; coordinates are screenshot
+pixels, mapped to screen points automatically.
+
+```
+move X Y
+click X Y [left|right|middle] [xN]
+double X Y
+drag X1 Y1 X2 Y2
+scroll X Y DX DY
+type "text to type"
+press KEY  |  press ctrl+l
+hold KEY | release KEY | hold mouse | release mouse
+wait MS
+inspect X Y W H          zoomed crop next turn
+say "..."                tell the user
+note "..."               remember for later turns
+task add "..." | task activate N | task done [N]
+press #N | type #N "..." | focus #N    accessibility elements
+done "..."               finished, with a summary
+```
+
+## Safety
+
+- **Dry-run is the default** in the CLI, GUI, brain and MCP. Drive is a
+  separate opt-in in settings.
+- **Confirmation for irreversible actions.** Send / delete / buy / pay /
+  submit-like steps pop a confirmation pill with a countdown that
+  defaults to Cancel.
+- **Esc twice within a second stops everything** and releases held
+  keys/buttons. CLI `--live` refuses to start without a working
+  Esc-Esc listener.
+- **Your input wins.** Moving the mouse yourself pauses Drive/Dry-run
+  (takeover).
+- **Coordinates are sanity-checked** against the frame; accessibility
+  elements are re-verified before acting and refused if they changed;
+  password field values are never read.
+- **Keys stay secret.** Environment or Secret Service only; never
+  written to files or logs; scrubbed from error messages. No telemetry.
+
+## CLI
+
+```
+swoop doctor                       checks + exact fix commands
+swoop demo                         offline scripted dry-run
+swoop gui                          desktop app
+swoop run --text "..." [--dry-run|--background|--live]
+swoop run --voice                  microphone (push-to-talk in GUI)
+swoop run --voice-file note.wav
+swoop serve                        local WebSocket brain (127.0.0.1)
+swoop mcp                          MCP server over stdio
+swoop mcp --http                   MCP over HTTP (SWOOP_MCP_TOKEN req.)
+swoop replay [runs/]               six-clock timing table for a run
+swoop bench                        capture + provider latency
+swoop capture [--out frame.png]    one frame, stats printed
+```
+
+Every action logs six clocks (observation / transport / inference /
+dispatch / app response / feedback) to local JSONL under
+`~/.local/share/swoop/runs/`; `swoop replay` prints the table.
+
+MCP tools: `swoop_observe`, `swoop_run_task`, `swoop_task_status`,
+`swoop_tasks`, `swoop_act`, `swoop_decide`, `swoop_point` (only with
+`SWOOP_MCP_POINTER=1`), `swoop_stop`, `swoop_set_mode` — same safety
+gate as everything else; risky actions are refused over MCP and must be
+confirmed in the GUI.
+
+## Compatibility
+
+| Environment | Capture | Input | Overlay / tray | Notes |
+| --- | --- | --- | --- | --- |
+| GNOME Wayland | portal | portal RemoteDesktop | window / AppIndicator if present | consent prompt once |
+| KDE Plasma Wayland | portal | portal RemoteDesktop | layer-shell if present / tray | consent prompt once |
+| Sway / Hyprland (wlroots) | grim | ydotool (uinput) | layer-shell | needs ydotoold + input group |
+| X11 (any desktop) | mss / scrot / import | xdotool | always-on-top window | global Ctrl+Space grab |
+| Headless | — | — | — | CLI, brain, MCP, demo, doctor all work |
+
+Audio: PipeWire, then PulseAudio, then ALSA. GUI: GTK4 + libadwaita
+preferred, GTK3 fallback, zero GUI deps for CLI/brain/MCP.
+
+## FAQ
+
+**It asks for screen-share permission.** That is your compositor's
+portal consent, shown once per session on Wayland. Approve it and
+Swoop remembers nothing itself — the system does.
+
+**Drive does nothing.** Drive is off until you enable *Allow Drive* in
+settings, and on Wayland it needs the portal consent above (or ydotool
+with `/dev/uinput` access — `swoop doctor` explains in plain words).
+
+**Can it act without moving my mouse?** Yes: Background mode uses
+accessibility actions inside the target app. It only works where apps
+expose accessibility, and Swoop says so instead of faking it.
+
+**Where do screenshots go?** To the model you configured, as part of
+each turn — nowhere else. `--exclude-app NAME` blanks frames while
+that app is in front. Run logs stay on your disk.
+
+**Fully local?** Point it at Ollama / LM Studio / vLLM and a local
+whisper; nothing leaves the machine.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests   # offline, no key/display
+python3 tools/make_assets.py            # redraw icon + intro frames
+```

@@ -1,0 +1,2 @@
+#!/bin/sh
+PYTHONPATH="/app/lib/swoop${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m swoop "$@"

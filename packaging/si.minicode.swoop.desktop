@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Swoop
+Comment=Talk, it clicks.
+Exec=swoop gui
+Icon=si.minicode.swoop
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=voice;agent;automation;assistant;
+StartupNotify=true

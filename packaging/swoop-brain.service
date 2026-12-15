@@ -1,0 +1,10 @@
+[Unit]
+Description=Swoop brain (local WebSocket agent server)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/swoop serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

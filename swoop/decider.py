@@ -1,0 +1,118 @@
+"""Fast decision checks: typed yes/no/pick questions.
+
+Used for: is this speech addressed to Swoop? is the request complete?
+is the task done? does this look risky? is the frame stale?
+Answers come from any provider via structured output, with an offline
+heuristic fallback so the checks still work with no key / no network.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+QUESTIONS = {
+    "for_me": "Is this speech addressed to the assistant (a request or "
+              "command), rather than conversation with someone else?",
+    "complete": "Does this request sound complete and actionable as-is, "
+                "rather than cut off mid-thought?",
+    "done": "Given the request and the latest screen description, is the "
+            "task finished?",
+    "risky": "Would the next action be hard to undo (send, delete, buy, "
+             "pay, submit, publish)?",
+    "stale": "Does the screen look unchanged/stale compared with before, "
+             "suggesting the last action had no effect?",
+}
+
+
+@dataclass
+class Decision:
+    answer: bool | str
+    source: str            # "provider" | "heuristic"
+    detail: str = ""
+
+
+# ---------------------------------------------------------------- heuristics
+_COMMAND_VERBS = re.compile(
+    r"\b(open|close|click|type|write|send|find|search|play|pause|scroll|"
+    r"show|tell|remind|book|order|download|install|delete|move|copy|"
+    r"paste|save|print|turn|set|check|read|summarize|translate)\b",
+    re.IGNORECASE)
+_TRAILING_CUT = re.compile(
+    r"\b(and|the|a|an|to|for|with|in|on|of|then|um+|uh+|er+)\s*$",
+    re.IGNORECASE)
+_RISKY = re.compile(
+    r"\b(send|delete|buy|purchase|pay|checkout|submit|publish|erase|"
+    r"transfer|withdraw|discard)\b", re.IGNORECASE)
+_DONE_WORDS = re.compile(
+    r"\b(done|finished|complete|saved|sent|success|all set)\b",
+    re.IGNORECASE)
+
+
+def heuristic(kind: str, text: str, options: list[str] | None = None) -> Decision:
+    text = (text or "").strip()
+    if kind == "pick":
+        opts = options or []
+        low = text.lower()
+        for opt in opts:
+            if opt.lower() in low:
+                return Decision(opt, "heuristic", "option named in text")
+        return Decision(opts[0] if opts else "", "heuristic", "default option")
+    if kind == "for_me":
+        yes = bool(_COMMAND_VERBS.search(text)) or text.lower().startswith(
+            ("swoop", "hey swoop", "please"))
+        return Decision(yes, "heuristic")
+    if kind == "complete":
+        if len(text.split()) < 2:
+            return Decision(False, "heuristic", "too short")
+        return Decision(not _TRAILING_CUT.search(text), "heuristic")
+    if kind == "done":
+        return Decision(bool(_DONE_WORDS.search(text)), "heuristic")
+    if kind == "risky":
+        return Decision(bool(_RISKY.search(text)), "heuristic")
+    if kind == "stale":
+        return Decision("unchanged" in text.lower()
+                        or "same as before" in text.lower(), "heuristic")
+    return Decision(False, "heuristic", f"unknown question {kind}")
+
+
+# ------------------------------------------------------------------- decider
+class Decider:
+    def __init__(self, provider=None) -> None:
+        """provider: a providers.Provider or None for heuristic-only."""
+        self.provider = provider
+
+    def ask(self, kind: str, text: str,
+            options: list[str] | None = None) -> Decision:
+        if self.provider is None or self.provider.spec.vendor == "demo":
+            return heuristic(kind, text, options)
+        try:
+            return self._ask_provider(kind, text, options)
+        except Exception as exc:  # network/key trouble: never block on it
+            fallback = heuristic(kind, text, options)
+            fallback.detail = f"provider failed ({type(exc).__name__}); heuristic"
+            return fallback
+
+    def _ask_provider(self, kind: str, text: str,
+                      options: list[str] | None) -> Decision:
+        if kind == "pick":
+            question = ("Pick exactly one of these options: "
+                        + ", ".join(options or []))
+            schema = '{"choice": "<one option>"}'
+        else:
+            question = QUESTIONS.get(kind, kind)
+            schema = '{"answer": true|false}'
+        system = ("You are a fast decision checker. Reply with ONLY a JSON "
+                  f"object like {schema}. No other text.")
+        raw = self.provider.complete(
+            system, f"Question: {question}\n\nText:\n{text}")
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            raise ValueError("no JSON in decider reply")
+        data = json.loads(match.group(0))
+        if kind == "pick":
+            choice = str(data.get("choice", ""))
+            if options and choice not in options:
+                raise ValueError("choice not in options")
+            return Decision(choice, "provider")
+        return Decision(bool(data.get("answer")), "provider")

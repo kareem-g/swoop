@@ -1,0 +1,403 @@
+"""Offline unit tests: no key, no network, no display needed."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+os.environ["SWOOP_RUNS_DIR"] = tempfile.mkdtemp(prefix="swoop-test-runs-")
+
+from swoop import backends, brain, decider, distro, grammar, mcp, providers
+from swoop import safety, timing
+from swoop.executor import Executor, evdev_code, xdotool_key
+from swoop.screen import png_dimensions, synthetic_frame
+
+
+class GrammarTest(unittest.TestCase):
+    def test_pointer_verbs(self):
+        self.assertEqual(grammar.parse_line("move 10 20").args, [10, 20])
+        cmd = grammar.parse_line("click 5 6 right x2")
+        self.assertEqual(cmd.args, [5, 6, "right", 2])
+        self.assertEqual(grammar.parse_line("double 1 2").verb, "double")
+        self.assertEqual(grammar.parse_line("drag 1 2 3 4").point, (3, 4))
+        self.assertEqual(grammar.parse_line("scroll 9 9 0 -3").args,
+                         [9, 9, 0, -3])
+        self.assertEqual(grammar.parse_line("inspect 0 0 100 50").verb,
+                         "inspect")
+
+    def test_text_and_keys(self):
+        self.assertEqual(grammar.parse_line('type "hello world"').args,
+                         ["hello world"])
+        self.assertEqual(grammar.parse_line("press ctrl+l").args, ["ctrl+l"])
+        self.assertEqual(grammar.parse_line("hold shift").verb, "hold")
+        self.assertEqual(grammar.parse_line("release mouse").args, ["mouse"])
+        self.assertEqual(grammar.parse_line("wait 250").args, [250])
+        self.assertEqual(grammar.parse_line('say "hi there"').args,
+                         ["hi there"])
+        self.assertEqual(grammar.parse_line('done "all set"').verb, "done")
+
+    def test_elements_and_tasks(self):
+        self.assertEqual(grammar.parse_line("press #3").args, [3])
+        cmd = grammar.parse_line('type #2 "oat milk"')
+        self.assertEqual((cmd.verb, cmd.args), ("type_elem", [2, "oat milk"]))
+        self.assertEqual(grammar.parse_line("focus #1").verb, "focus_elem")
+        self.assertEqual(grammar.parse_line('task add "open notes"').verb,
+                         "task_add")
+        self.assertEqual(grammar.parse_line("task activate 2").args, [2])
+        self.assertEqual(grammar.parse_line("task done").args, [0])
+        self.assertEqual(grammar.parse_line('note "remember this"').verb,
+                         "note")
+
+    def test_ignored_and_bad_lines(self):
+        self.assertIsNone(grammar.parse_line(""))
+        self.assertIsNone(grammar.parse_line("# a comment"))
+        with self.assertRaises(grammar.ParseError):
+            grammar.parse_line("frobnicate 1 2")
+        with self.assertRaises(grammar.ParseError):
+            grammar.parse_line("click x y")
+        with self.assertRaises(grammar.ParseError):
+            grammar.parse_line('type "unbalanced')
+
+    def test_line_splitter_streams(self):
+        splitter = grammar.LineSplitter()
+        self.assertEqual(splitter.feed("move 1"), [])
+        self.assertEqual(splitter.feed(" 2\nclick 3 4\nsay \"h"),
+                         ["move 1 2", "click 3 4"])
+        self.assertEqual(splitter.flush(), ['say "h'])
+
+
+class SafetyTest(unittest.TestCase):
+    def test_out_of_frame_blocked(self):
+        cmd = grammar.parse_line("click 5000 10")
+        risk = safety.assess(cmd, frame_size=(1280, 720))
+        self.assertEqual(risk.level, "block")
+
+    def test_risky_element_confirms(self):
+        cmd = grammar.parse_line("press #1")
+        risk = safety.assess(cmd, element_label="Send message")
+        self.assertEqual(risk.level, "confirm")
+        risk = safety.assess(cmd, element_label="Delete draft")
+        self.assertEqual(risk.level, "confirm")
+
+    def test_enter_in_message_context_confirms(self):
+        cmd = grammar.parse_line("press enter")
+        self.assertEqual(
+            safety.assess(cmd, context_text="reply to the message").level,
+            "confirm")
+        self.assertEqual(
+            safety.assess(cmd, context_text="open the file").level, "ok")
+
+    def test_plain_click_ok(self):
+        cmd = grammar.parse_line("click 100 100")
+        self.assertEqual(
+            safety.assess(cmd, frame_size=(1280, 720)).level, "ok")
+
+    def test_esc_esc(self):
+        control = safety.StopControl()
+        self.assertFalse(control.note_escape(now=100.0))
+        self.assertTrue(control.note_escape(now=100.5))
+        self.assertTrue(control.stopped)
+        slow = safety.StopControl()
+        slow.note_escape(now=100.0)
+        self.assertFalse(slow.note_escape(now=102.0))
+        self.assertFalse(slow.stopped)
+
+    def test_scrub(self):
+        text = "failed with sk-abcdefgh12345678 and Bearer xyz"
+        cleaned = safety.scrub(text, ["xyz"])
+        self.assertNotIn("sk-abcdefgh", cleaned)
+        self.assertNotIn("xyz", cleaned)
+
+
+class DeciderTest(unittest.TestCase):
+    def test_heuristics(self):
+        d = decider.Decider(None)
+        self.assertTrue(d.ask("for_me", "open the notes app").answer)
+        self.assertFalse(d.ask("for_me", "the weather is nice").answer)
+        self.assertTrue(d.ask("complete", "open the notes app").answer)
+        self.assertFalse(d.ask("complete", "open the").answer)
+        self.assertTrue(d.ask("risky", "delete the draft").answer)
+        self.assertFalse(d.ask("risky", "open the draft").answer)
+        self.assertTrue(d.ask("done", "file saved successfully").answer)
+        self.assertEqual(
+            d.ask("pick", "choose the second one",
+                  options=["first", "second"]).answer, "second")
+
+    def test_provider_structured(self):
+        class FakeProvider:
+            class spec:
+                vendor = "openai"
+
+            def complete(self, system, user):
+                return '{"answer": true}'
+
+        d = decider.Decider(FakeProvider())
+        decision = d.ask("done", "anything")
+        self.assertTrue(decision.answer)
+        self.assertEqual(decision.source, "provider")
+
+    def test_provider_failure_falls_back(self):
+        class BrokenProvider:
+            class spec:
+                vendor = "openai"
+
+            def complete(self, system, user):
+                raise RuntimeError("down")
+
+        d = decider.Decider(BrokenProvider())
+        decision = d.ask("risky", "pay the invoice")
+        self.assertTrue(decision.answer)
+        self.assertEqual(decision.source, "heuristic")
+
+
+class ProviderTest(unittest.TestCase):
+    def test_spec_parse(self):
+        spec = providers.ProviderSpec.parse("openrouter:openai/gpt-5-mini")
+        self.assertEqual((spec.vendor, spec.model),
+                         ("openrouter", "openai/gpt-5-mini"))
+        with self.assertRaises(ValueError):
+            providers.ProviderSpec.parse("nope:model")
+        with self.assertRaises(ValueError):
+            providers.ProviderSpec.parse("justtext")
+
+    def test_request_shaping(self):
+        turn = providers.Turn(system="sys", user_text="hi",
+                              image_png=b"\x89PNG fake")
+        for vendor in ("openai", "anthropic", "gemini", "ollama",
+                       "lmstudio", "vllm", "openai-compatible",
+                       "openrouter"):
+            spec = providers.ProviderSpec(vendor, "m")
+            url, headers, body = providers.build_request(spec, turn, "k")
+            self.assertTrue(url.startswith("http"), vendor)
+            self.assertIn("m", json.dumps(body))
+            # The key travels in headers, never in the body.
+            self.assertNotIn('"k"', json.dumps(body))
+
+    def test_delta_parsing(self):
+        self.assertEqual(providers.delta_text(
+            "openai", {"choices": [{"delta": {"content": "hi"}}]}), "hi")
+        self.assertEqual(providers.delta_text(
+            "anthropic", {"type": "content_block_delta",
+                          "delta": {"text": "yo"}}), "yo")
+        self.assertEqual(providers.delta_text(
+            "gemini", {"candidates": [{"content": {
+                "parts": [{"text": "a"}, {"text": "b"}]}}]}), "ab")
+        self.assertEqual(providers.delta_text(
+            "ollama", {"message": {"content": "ok"}}), "ok")
+        self.assertEqual(providers.delta_text("openai", {"junk": 1}), "")
+
+    def test_demo_provider_offline(self):
+        provider = providers.Provider(
+            providers.ProviderSpec.parse("demo:scripted"))
+        text = "".join(provider.stream(
+            providers.Turn(system="s", user_text="u")))
+        self.assertIn("click 640 360", text)
+
+
+class DistroTest(unittest.TestCase):
+    def _detect(self, text):
+        return distro.detect_distro(text, which=lambda name: None)
+
+    def test_families(self):
+        cases = [
+            ('ID=ubuntu\nPRETTY_NAME="Ubuntu 24.04"', "debian", "apt"),
+            ('ID=debian', "debian", "apt"),
+            ('ID=fedora', "fedora", "dnf"),
+            ('ID=rhel\nID_LIKE="fedora"', "fedora", "dnf"),
+            ('ID=arch', "arch", "pacman"),
+            ('ID=manjaro\nID_LIKE=arch', "arch", "pacman"),
+            ('ID=opensuse-tumbleweed', "suse", "zypper"),
+            ('ID=alpine', "alpine", "apk"),
+            ('ID=void', "unknown", ""),
+        ]
+        for text, family, manager in cases:
+            found = self._detect(text)
+            self.assertEqual((found.family, found.manager),
+                             (family, manager), text)
+
+    def test_install_hints(self):
+        hints = {
+            "debian": "sudo apt install -y xdotool",
+            "fedora": "sudo dnf install -y xdotool",
+            "arch": "sudo pacman -S --needed xdotool",
+            "suse": "sudo zypper install -y xdotool",
+            "alpine": "sudo apk add xdotool",
+        }
+        for family, expected in hints.items():
+            d = distro.Distro(family=family)
+            self.assertEqual(d.install_hint("xdotool"), expected)
+
+
+class BackendSelectionTest(unittest.TestCase):
+    def _env(self, environ, tools):
+        return backends.probe_env(
+            environ, which=lambda name: f"/usr/bin/{name}"
+            if name in tools else None)
+
+    def test_gnome_wayland_portal(self):
+        env = self._env(
+            {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "GNOME",
+             "WAYLAND_DISPLAY": "wayland-0"},
+            {"pw-record", "gdbus", "gnome-screenshot"})
+        self.assertEqual(env.compositor, "gnome")
+        choice = backends.choose_backends(env, portal=True)
+        self.assertEqual((choice.capture, choice.input, choice.audio,
+                          choice.shortcut),
+                         ("portal", "portal", "pipewire", "portal"))
+
+    def test_kde_wayland_portal(self):
+        env = self._env(
+            {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "KDE",
+             "WAYLAND_DISPLAY": "wayland-0"},
+            {"parecord", "gdbus"})
+        self.assertEqual(env.compositor, "kde")
+        choice = backends.choose_backends(env, portal=True,
+                                          has_appindicator=True)
+        self.assertEqual(choice.capture, "portal")
+        self.assertEqual(choice.audio, "pulse")
+        self.assertEqual(choice.tray, "appindicator")
+
+    def test_sway_wlroots_grim_ydotool(self):
+        env = self._env(
+            {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "sway",
+             "WAYLAND_DISPLAY": "wayland-1"},
+            {"grim", "ydotool", "arecord"})
+        self.assertEqual(env.compositor, "wlroots")
+        choice = backends.choose_backends(env, portal=False,
+                                          has_layer_shell=True)
+        self.assertEqual((choice.capture, choice.input, choice.audio,
+                          choice.overlay, choice.shortcut),
+                         ("grim", "ydotool", "alsa", "layer-shell",
+                          "in-app"))
+
+    def test_x11_xdotool(self):
+        env = self._env(
+            {"XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "XFCE",
+             "DISPLAY": ":0"},
+            {"xdotool", "scrot", "arecord"})
+        choice = backends.choose_backends(env, portal=False, has_mss=False)
+        self.assertEqual((choice.capture, choice.input, choice.shortcut),
+                         ("scrot", "xdotool", "x11-grab"))
+
+    def test_headless(self):
+        env = self._env({}, set())
+        choice = backends.choose_backends(env, portal=False, has_mss=False)
+        self.assertEqual((choice.capture, choice.input), ("none", "none"))
+        self.assertFalse(env.has_display)
+
+
+class ExecutorTest(unittest.TestCase):
+    def test_dry_run_injects_nothing(self):
+        executor = Executor(mode="dry-run", backend="none")
+        result = executor.execute(grammar.parse_line("click 10 10"))
+        self.assertTrue(result.ok)
+        self.assertFalse(result.injected)
+
+    def test_background_refuses_pointer(self):
+        executor = Executor(mode="background", backend="none")
+        result = executor.execute(grammar.parse_line("click 10 10"))
+        self.assertFalse(result.ok)
+        self.assertIn("never moves the pointer", result.detail)
+
+    def test_coordinate_mapping(self):
+        executor = Executor(frame_size=(1280, 720),
+                            display_size=(2560, 1440))
+        self.assertEqual(executor.map_point(640, 360), (1280, 720))
+
+    def test_key_maps(self):
+        self.assertEqual(xdotool_key("ctrl+l"), "ctrl+l")
+        self.assertEqual(xdotool_key("enter"), "Return")
+        self.assertEqual(evdev_code("enter"), 28)
+        self.assertEqual(evdev_code("a"), 30)
+        self.assertIsNone(evdev_code("nosuchkey"))
+
+
+class TimingTest(unittest.TestCase):
+    def test_run_log_and_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = timing.RunLog(Path(tmp), request="test",
+                                provider="demo:scripted", mode="dry-run")
+            log.action(timing.ActionTiming(
+                command="click 1 2", turn=1, observation_ms=10,
+                transport_ms=20, inference_ms=30, dispatch_ms=1,
+                app_response_ms=5, feedback_ms=7, outcome="dry-run"))
+            log.finish("done")
+            records = timing.load_run(log.path)
+            table = timing.replay_table(records)
+            self.assertIn("click 1 2", table)
+            self.assertIn("73", table)  # total ms
+
+
+class BrainFramingTest(unittest.TestCase):
+    def test_encode_decode_roundtrip(self):
+        payload = json.dumps({"type": "ping"}).encode()
+        frame = brain.encode_frame(payload)
+        opcode, decoded, used = brain.decode_frame(frame)
+        self.assertEqual((opcode, decoded), (1, payload))
+        self.assertEqual(used, len(frame))
+
+    def test_masked_client_frame(self):
+        payload = b"hello"
+        mask = b"\x01\x02\x03\x04"
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        frame = bytes([0x81, 0x80 | len(payload)]) + mask + masked
+        opcode, decoded, _used = brain.decode_frame(frame)
+        self.assertEqual(decoded, payload)
+
+    def test_accept_key_known_vector(self):
+        # RFC 6455 example.
+        self.assertEqual(
+            brain.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+
+class McpTest(unittest.TestCase):
+    def test_tools_list_and_decide(self):
+        server = mcp.SwoopMCP()
+        reply = server.handle_rpc({"jsonrpc": "2.0", "id": 1,
+                                   "method": "tools/list"})
+        names = [t["name"] for t in reply["result"]["tools"]]
+        for expected in ("swoop_observe", "swoop_run_task",
+                         "swoop_task_status", "swoop_tasks", "swoop_act",
+                         "swoop_decide", "swoop_point", "swoop_stop",
+                         "swoop_set_mode"):
+            self.assertIn(expected, names)
+        out = server.call_tool("swoop_decide",
+                               {"kind": "risky", "text": "delete it"})
+        self.assertTrue(out["answer"])
+
+    def test_act_dry_run_and_pointer_gate(self):
+        server = mcp.SwoopMCP()
+        out = server.call_tool("swoop_act", {"command": "click 10 10"})
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["injected"])
+        out = server.call_tool("swoop_point", {"x": 1, "y": 2})
+        self.assertFalse(out["ok"])  # pointer lane off by default
+
+
+class ScreenTest(unittest.TestCase):
+    def test_synthetic_frame(self):
+        frame = synthetic_frame()
+        self.assertEqual((frame.width, frame.height), (1280, 720))
+        self.assertEqual(png_dimensions(frame.png), (1280, 720))
+        self.assertGreater(len(frame.png), 100)
+
+
+class DemoAgentTest(unittest.TestCase):
+    def test_demo_run_completes(self):
+        from swoop.agent import build_agent
+        from swoop.config import Settings
+        events = []
+        agent = build_agent(
+            Settings(), "dry-run", lambda cmd, risk: False,
+            on_event=lambda kind, payload: events.append(kind),
+            provider_text="demo:scripted", synthetic=True)
+        state = agent.run("type my list")
+        self.assertTrue(state.done)
+        self.assertIn("command", events)
+
+
+if __name__ == "__main__":
+    unittest.main()
